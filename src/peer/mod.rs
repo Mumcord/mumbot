@@ -530,9 +530,16 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
     }
 
     async fn announce(&self, receivers: &[u32]) {
-        if let Some(relay) = self.announcement() {
-            self.send(receivers, &relay).await;
+        let Some(relay) = self.announcement() else {
+            return;
+        };
+        let Some(mut data) = encode(&relay) else {
+            return;
+        };
+        if let Some(version) = self.status.as_ref().and_then(|s| s.ver.as_deref()) {
+            data = wire::with_relay_version(data, version);
         }
+        self.send_data(receivers, data).await;
     }
 
     async fn on_hello(&mut self, sender: u32, screen: bool, plugins: bool, camera: bool) {
@@ -565,13 +572,12 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
     }
 
     async fn send(&self, receivers: &[u32], message: &PeerMessage) {
-        let data = match message.encode() {
-            Ok(data) => data,
-            Err(error) => {
-                tracing::warn!(%error, "peer: message not encoded");
-                return;
-            }
-        };
+        if let Some(data) = encode(message) {
+            self.send_data(receivers, data).await;
+        }
+    }
+
+    async fn send_data(&self, receivers: &[u32], data: Vec<u8>) {
         if let Err(error) = self.link.send(receivers, data).await {
             tracing::warn!(%error, "peer: plugin data not sent");
         }
@@ -1062,6 +1068,17 @@ fn pair_key(a: &str, b: &str) -> (String, String) {
 
 /// 43 base64url characters: 32 random bytes from the relay.
 /// The relay certificate fingerprint from the lowercase hex the status check normalized it to.
+/// The message as plugin data; a message that cannot be encoded is logged and not sent.
+fn encode(message: &PeerMessage) -> Option<Vec<u8>> {
+    match message.encode() {
+        Ok(data) => Some(data),
+        Err(error) => {
+            tracing::warn!(%error, "peer: message not encoded");
+            None
+        }
+    }
+}
+
 fn fingerprint(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;

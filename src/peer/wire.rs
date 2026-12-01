@@ -53,6 +53,29 @@ pub fn hello_lists(data: &[u8], feature: &str) -> bool {
         })
 }
 
+/// Adds the relay's version to an encoded relay announcement as `rv`.
+///
+/// `RelayAnnouncement` of the shared crate has no field for it yet, so the key is appended to
+/// the encoded JSON object. Clients that do not know `rv` ignore it like any unknown field. The
+/// announcement goes out unchanged when the result would not fit into one plugin data message:
+/// the version is only shown, the rest is needed to connect.
+pub fn with_relay_version(announcement: Vec<u8>, version: &str) -> Vec<u8> {
+    let (Some(body), Ok(version)) = (
+        announcement.strip_suffix(b"}"),
+        serde_json::to_string(version),
+    ) else {
+        return announcement;
+    };
+    let mut data = body.to_vec();
+    data.extend_from_slice(br#","rv":"#);
+    data.extend_from_slice(version.as_bytes());
+    data.push(b'}');
+    if data.len() > mumble_client_protocol::PLUGIN_DATA_MAX {
+        return announcement;
+    }
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +95,63 @@ mod tests {
             }) => Some((rid, peer, relay_use)),
             _ => None,
         }
+    }
+
+    fn announcement(host: &str) -> PeerMessage {
+        PeerMessage::Relay(RelayAnnouncement {
+            host: host.into(),
+            udp: 443,
+            tcp: 443,
+            fingerprint: [0xab; 32],
+            state: RelayState::Up,
+            seq: 4,
+            uses: Some(vec![RelayUse::Images]),
+            broadcast: Some(25),
+            plugin_data_kbps: None,
+            registered_only: false,
+            media: true,
+        })
+    }
+
+    #[test]
+    fn the_relay_version_is_appended_and_older_clients_still_read_the_announcement() {
+        let relay = announcement("relay.example.org");
+        let plain = relay.encode().expect("encodes");
+        let data = with_relay_version(plain.clone(), "0.3.1");
+        assert!(data.ends_with(br#","mv":2,"rv":"0.3.1"}"#));
+        let mut expected = json(&relay);
+        expected["rv"] = "0.3.1".into();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data).expect("json"),
+            expected
+        );
+        // The decoder of the shared crate knows no `rv`: it must read everything else unchanged.
+        assert_eq!(PeerMessage::decode(&data).expect("decodes"), relay);
+
+        // Characters that need escaping stay inside the JSON string.
+        let quoted = with_relay_version(plain, r#"0.3.1 "x\y""#);
+        let value: serde_json::Value = serde_json::from_slice(&quoted).expect("json");
+        assert_eq!(value["rv"], r#"0.3.1 "x\y""#);
+        assert_eq!(PeerMessage::decode(&quoted).expect("decodes"), relay);
+    }
+
+    #[test]
+    fn the_relay_version_is_left_out_when_the_announcement_would_get_too_large() {
+        // The longest host and the longest version together stay far below the limit.
+        let label = "a".repeat(61);
+        let host = format!("{label}.{label}.{label}.{label}.b.com");
+        assert_eq!(host.len(), 253);
+        let longest = announcement(&host).encode().expect("encodes");
+        let data = with_relay_version(longest, &"9".repeat(32));
+        assert!(data.len() <= mumble_client_protocol::PLUGIN_DATA_MAX);
+        assert!(data.ends_with(br#"9"}"#));
+
+        let mut full = br#"{"v":1,"t":"relay","pad":""#.to_vec();
+        full.resize(mumble_client_protocol::PLUGIN_DATA_MAX - 2, b'x');
+        full.extend_from_slice(br#""}"#);
+        assert_eq!(with_relay_version(full.clone(), "0.3.1"), full);
+        // Not a JSON object: nothing to append to.
+        assert_eq!(with_relay_version(b"[]".to_vec(), "0.3.1"), b"[]");
     }
 
     #[test]
