@@ -1066,8 +1066,6 @@ fn pair_key(a: &str, b: &str) -> (String, String) {
     }
 }
 
-/// 43 base64url characters: 32 random bytes from the relay.
-/// The relay certificate fingerprint from the lowercase hex the status check normalized it to.
 /// The message as plugin data; a message that cannot be encoded is logged and not sent.
 fn encode(message: &PeerMessage) -> Option<Vec<u8>> {
     match message.encode() {
@@ -1079,6 +1077,8 @@ fn encode(message: &PeerMessage) -> Option<Vec<u8>> {
     }
 }
 
+/// 43 base64url characters: 32 random bytes from the relay.
+/// The relay certificate fingerprint from the lowercase hex the status check normalized it to.
 fn fingerprint(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
