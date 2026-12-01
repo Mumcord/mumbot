@@ -6,6 +6,8 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-01
+
 ### Added
 
 - Peer module: the relay announcement to Mumcord clients carries the relay's version as `rv`
