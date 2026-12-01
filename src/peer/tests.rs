@@ -243,6 +243,7 @@ fn status(boot_id: &str) -> Status {
         broadcast: None,
         plugin_data: None,
         media: 0,
+        ver: None,
     }
 }
 
@@ -673,6 +674,38 @@ async fn a_relay_without_uses_or_broadcasts_announces_neither() {
     let sent = s.link.take_sent();
     assert!(sent[0].1.get("u").is_none());
     assert!(sent[0].1.get("bc").is_none());
+}
+
+#[tokio::test]
+async fn the_relays_version_goes_into_the_announcement() {
+    let mut s = setup();
+    let mut relay = status("one");
+    relay.ver = Some("0.3.1".into());
+    *s.relay.status.lock().expect("lock") = Some(relay.clone());
+    s.peer.check_status().await;
+    s.peer.on_event(hello(CAROL), Instant::now()).await;
+    let sent = s.link.take_sent();
+    assert_eq!(sent[0].1["t"], "relay");
+    assert_eq!(sent[0].1["rv"], "0.3.1");
+    assert_eq!(sent[0].1["seq"], 1);
+
+    // An updated relay is a change like any other: everyone gets the new version.
+    relay.ver = Some("0.3.2".into());
+    *s.relay.status.lock().expect("lock") = Some(relay);
+    s.peer.check_status().await;
+    let sent = s.link.take_sent();
+    assert_eq!(sent[0].1["rv"], "0.3.2");
+    assert_eq!(sent[0].1["seq"], 2);
+}
+
+#[tokio::test]
+async fn a_relay_without_a_version_announces_none() {
+    let mut s = ready().await;
+    s.peer.check_status().await;
+    s.peer.on_event(hello(CAROL), Instant::now()).await;
+    let sent = s.link.take_sent();
+    assert_eq!(sent[0].1["t"], "relay");
+    assert!(sent[0].1.get("rv").is_none());
 }
 
 #[tokio::test]

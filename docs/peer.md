@@ -46,7 +46,7 @@ official Mumble clients ignore. Each message is compact JSON of at most 1000 byt
    and answers it, to that client only:
 
    ```json
-   {"v":1,"t":"relay","host":"relay.example.org","udp":443,"tcp":443,"fp":"<64 hex>","state":"up","seq":4,"u":["img","file","scr","plg","cam"],"bc":25,"pk":512,"reg":true}
+   {"v":1,"t":"relay","host":"relay.example.org","udp":443,"tcp":443,"fp":"<64 hex>","state":"up","seq":4,"u":["img","file","scr","plg","cam"],"bc":25,"pk":512,"reg":true,"rv":"0.3.1"}
    ```
 
    `host`, ports and `fp` (SHA-256 of the relay certificate) come from the relay's status, so the
@@ -66,8 +66,10 @@ official Mumble clients ignore. Each message is compact JSON of at most 1000 byt
    kilobits per second one participant may send as plugin data (`plugin_data.max_kbps_per_sender`);
    it is left out when the relay reports no such limit or does not allow plugin data. `reg: true`
    says that guests get no token (`registered_only = true`, or `allowed_groups` set), so a guest's
-   client can say so before it tries. When any of them changes, every remembered client gets a new
-   announcement.
+   client can say so before it tries. `rv` is the relay's version (`ver` in the relay's status,
+   for example `"rv":"0.3.1"`), which clients can show; it is left out when the relay reports
+   none (an older relay) or reports something other than up to 32 printable ASCII characters.
+   When any of them changes, every remembered client gets a new announcement.
 
 2. **Token.** A client that wants a relayed connection to one other person asks the bot:
 
@@ -273,7 +275,7 @@ times out after 5 seconds.
 
 | Call | Answer | When |
 | --- | --- | --- |
-| `GET /v1/status` | `200 {"boot_id","host","udp","tcp","fp",…}` | Every 30 seconds; the first check right at start. A new `boot_id` means the relay restarted. |
+| `GET /v1/status` | `200 {"boot_id","host","udp","tcp","fp",…}` (optionally `"ver"`, the relay's version) | Every 30 seconds; the first check right at start. A new `boot_id` means the relay restarted. |
 | `POST /v1/pairs` with `{"a":"<cert hash>","b":"<cert hash>","use":"images|files|screen_share|plugin_data"}` | `201 {"tok","expires_in"}`, `403` use off, `503` relay full, `429` rate limited | For every accepted token request. |
 | `DELETE /v1/peers/{cert hash}` | `204` | When the last remembered session with that certificate leaves or changes certificate, or loses access. |
 | `POST /v1/broadcasts` with `{"publisher":"<cert hash>","max_viewers":n}`, plus `"use":"plugin_data"` for plugin data | `201 {"id","tok","expires_in"}`, `403` that use off, `503` no room for another broadcast | For every accepted `bcast-req`. |

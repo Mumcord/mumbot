@@ -2,7 +2,8 @@
 //! logic can be tested against a mock.
 //!
 //! HTTP/1.1 with JSON and `Authorization: Bearer <secret>`:
-//! - `GET /v1/status` → `{"boot_id","host","udp","tcp","fp",…}`
+//! - `GET /v1/status` → `{"boot_id","host","udp","tcp","fp",…}`, with the relay's version as
+//!   `ver` on relays that report it
 //! - `POST /v1/pairs` with `{"a","b","use"}` (two certificate hashes and
 //!   `images|files|screen_share|plugin_data|camera`) → `201 {"tok","expires_in"}`, `403` when the use is
 //!   disabled, `503` when the relay is full, `429` when the bot asks too often
@@ -64,6 +65,29 @@ pub struct Status {
     /// The relay's media profile version (Mumcord FR-7.96); absent or 0 is the old format.
     #[serde(default)]
     pub media: u8,
+    /// The relay's software version (for example `0.3.1`), shown to people in their client.
+    /// `None` on a relay that reports none, or when the value is not a short plain text.
+    #[serde(default, deserialize_with = "relay_version")]
+    pub ver: Option<String>,
+}
+
+/// Longest relay version the bot passes on; real ones are a few characters.
+const MAX_VERSION_LEN: usize = 32;
+
+/// Reads `ver` leniently: the version is only shown, so a value the bot will not pass on (not a
+/// string, empty, too long, anything but printable ASCII) counts as missing instead of failing
+/// the whole status and taking the relay offline.
+fn relay_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(clean_version))
+}
+
+fn clean_version(version: &str) -> Option<String> {
+    let version = version.trim();
+    let plain = version.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+    (!version.is_empty() && version.len() <= MAX_VERSION_LEN && plain).then(|| version.to_owned())
 }
 
 /// The relay's broadcast limits from `GET /v1/status`.
@@ -762,6 +786,60 @@ mod tests {
         );
     }
 
+    fn status_with(extra: &str) -> Status {
+        let json = format!(
+            r#"{{"boot_id":"b","host":"relay.example.org","udp":443,"tcp":443,"fp":"{}"{extra}}}"#,
+            "ab".repeat(32)
+        );
+        serde_json::from_str(&json).expect("status")
+    }
+
+    #[test]
+    fn the_relay_version_is_read_from_the_status() {
+        assert_eq!(
+            status_with(r#","ver":"0.3.1""#).ver.as_deref(),
+            Some("0.3.1")
+        );
+        assert_eq!(
+            status_with(r#","ver":"  1.0.0-rc.1+build 7 ""#)
+                .ver
+                .as_deref(),
+            Some("1.0.0-rc.1+build 7")
+        );
+        let longest = "9".repeat(32);
+        assert_eq!(
+            status_with(&format!(r#","ver":"{longest}""#)).ver,
+            Some(longest)
+        );
+    }
+
+    #[test]
+    fn a_relay_without_a_version_reports_none() {
+        assert_eq!(status_with("").ver, None);
+        assert_eq!(status_with(r#","ver":null"#).ver, None);
+    }
+
+    #[test]
+    fn an_invalid_relay_version_counts_as_missing() {
+        let too_long = format!(r#","ver":"{}""#, "9".repeat(33));
+        for extra in [
+            r#","ver":"""#,
+            r#","ver":"   ""#,
+            r#","ver":"0.3.1\n<b>""#,
+            r#","ver":"0.3.1\u0000""#,
+            r#","ver":"v\u00e4rsion""#,
+            r#","ver":3"#,
+            r#","ver":["0.3.1"]"#,
+            r#","ver":{"major":0}"#,
+            too_long.as_str(),
+        ] {
+            let status = status_with(extra);
+            assert_eq!(status.ver, None, "{extra}");
+            // The rest of the status is still good: a bad version never takes the relay offline.
+            assert_eq!(status.host, "relay.example.org", "{extra}");
+        }
+    }
+
     #[test]
     fn status_is_checked_before_it_is_announced() {
         let good = Status {
@@ -774,6 +852,7 @@ mod tests {
             broadcast: None,
             plugin_data: None,
             media: 0,
+            ver: None,
         };
         assert_eq!(good.clone().validate().expect("valid").fp, "ab".repeat(32));
         let bad: [fn(&mut Status); 9] = [
