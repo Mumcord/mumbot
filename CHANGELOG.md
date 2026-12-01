@@ -6,6 +6,14 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Peer module: the relay announcement to Mumcord clients carries the relay's version as `rv`
+  (for example `"rv":"0.3.1"`), taken from the new optional `ver` field of the relay's
+  `GET /v1/status`, so a client can show which mumpeer version it uses. Relays that report no
+  version, and versions that are not up to 32 printable ASCII characters, leave `rv` out. Older
+  clients ignore the new field.
+
 ## [0.6.0] - 2026-11-15
 
 ### Added
