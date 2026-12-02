@@ -6,6 +6,30 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- History module: after downtime the bot fills its gaps. It asks the Mumcord users on the server
+  for the messages of its recorded channels from the time it was offline, the same way a Mumcord
+  client asks another client (history sync; nothing changes in Mumcord or on the Mumble server),
+  10 seconds after every login and again 10 minutes, 1 hour, 6 hours and 24 hours later. Messages
+  it does not have yet are stored with their original send time and with the name and certificate
+  hash of who supplied them (new columns `origin_name`, `origin_cert`, `backfilled_at`), and are
+  handed to Mumcord users like recorded ones. Backfilled messages are second-hand and unsigned;
+  `docs/history.md` ("Filling gaps after downtime") explains the limits and how to list and
+  delete what one person supplied. Locked channels are asked for only when the bot sits in them,
+  with the password proof.
+- History module: new key `backfill` in `[history]` (default `true`); `false` keeps the previous
+  behaviour: the bot never asks and ignores every answer.
+
+### Changed
+
+- **Upgrade note:** existing history bots start asking Mumcord users for missed messages after
+  this update without any config change, and their comment says so. Set `backfill = false` to
+  opt out. A bot asks for the first time after its first restart on the new version, because
+  only then does it know how long it was away.
+- History module: the database is upgraded to schema version 2 at the first start (all messages
+  are kept).
+
 ## [0.6.1] - 2026-12-01
 
 ### Added
