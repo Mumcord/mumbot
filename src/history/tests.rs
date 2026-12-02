@@ -43,6 +43,7 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
         retention_days: 7,
         max_messages_per_channel: 5000,
         database: None,
+        backfill: true,
     }
 }
 
@@ -861,3 +862,5 @@ fn open_channels_need_no_proof_even_with_tokens() {
         "listeners of open channels are answered"
     );
 }
+
+mod backfill;

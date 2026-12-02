@@ -1,6 +1,7 @@
 //! The history module's state between events: what to record, and the holder side of
 //! Mumcord's history sync (spec 04, FR-4.4 to FR-4.16), ported from Mumcord's
-//! `crates/engine/src/history_sync/core.rs` (the "Answering" half).
+//! `crates/engine/src/history_sync/core.rs` (the "Answering" half). The requester side that
+//! fills the bot's own gaps after downtime (spec 06) is in [`backfill`].
 //!
 //! **Recording:** a channel message is stored for every recorded channel it reaches that the
 //! bot receives live (its own channel or a channel it listens to). Private messages are never
@@ -34,6 +35,10 @@ use super::store::{Record, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
 use crate::checks::resolve_channel;
 use crate::webhook::ChannelRef;
+
+mod backfill;
+
+pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
 
 /// How far back an answer reaches (mumcord FR-1.60).
 pub const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -158,6 +163,8 @@ pub struct Core {
     queries: Vec<u32>,
     outbox: Outbox,
     pacing: Bucket,
+    /// The requester side (spec 06).
+    backfill: backfill::Backfill,
 }
 
 impl Core {
@@ -174,7 +181,13 @@ impl Core {
             queries: Vec::new(),
             outbox: Outbox::default(),
             pacing: Bucket::new(SEND_RATE, SEND_BURST, now),
+            backfill: backfill::Backfill::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// Takes over a snapshot of the connection after a login or missed events. People keep the
@@ -188,6 +201,8 @@ impl Core {
         for user in state.users.values() {
             self.user_seen(user, now);
         }
+        self.forget_unrecorded();
+        self.own_live_changed(now);
     }
 
     /// One event of the connection; text messages go through [`Core::record`].
@@ -201,11 +216,15 @@ impl Core {
             }
             Event::UserUpdated(change) => {
                 self.user_seen(&change.user, now);
+                let own = Some(change.user.session) == self.state.session;
                 self.state.users.insert(change.user.session, change.user);
+                if own {
+                    self.own_live_changed(now);
+                }
             }
             Event::UserRemoved { user, .. } => {
                 self.state.users.remove(&user.session);
-                self.user_left(user.session);
+                self.user_left(user.session, now);
             }
             Event::PluginData(data) if data.data_id == DATA_ID => {
                 if let Some(sender) = data.sender {
@@ -221,6 +240,7 @@ impl Core {
                 self.permissions.clear();
                 self.queries.clear();
                 self.outbox = Outbox::default();
+                self.backfill = backfill::Backfill::default();
             }
             _ => {}
         }
@@ -261,11 +281,12 @@ impl Core {
         std::mem::take(&mut self.queries)
     }
 
-    fn user_left(&mut self, session: u32) {
+    fn user_left(&mut self, session: u32, now: i64) {
         self.peers.remove(&session);
         self.serves.retain(|s| s.requester != session);
         self.challenges.retain(|c| c.requester != session);
         self.outbox.forget(session);
+        self.holder_left(session, now);
     }
 
     /// Stores a text message for every recorded channel it reaches (FR-4.5, FR-4.6). `state`
@@ -314,6 +335,7 @@ impl Core {
                 &Packet::Deny { req: challenge.req },
             );
         }
+        self.backfill_tick(now);
     }
 
     /// Packets due now, paced below the server's limit, as (receivers, data).
@@ -351,12 +373,32 @@ impl Core {
             } => self.answer_hashes(sender, req, channel, from, to, now),
             Packet::Fetch { req, wanted } => self.answer_fetch(sender, req, &wanted, now),
             Packet::Proof { req, macs } => self.answer_proof(sender, req, &macs, now),
-            // The bot never asks, so answers to requests are not for it.
-            Packet::Availability { .. }
-            | Packet::Hashes { .. }
-            | Packet::Part { .. }
-            | Packet::Deny { .. }
-            | Packet::Challenge { .. } => {}
+            // Answers to the bot's own requests (spec 06); without an open request of that
+            // number to that person they are dropped.
+            Packet::Availability {
+                req,
+                channel,
+                count,
+                ..
+            } => self.on_availability(sender, req, channel, count),
+            Packet::Hashes {
+                req,
+                index,
+                last,
+                hashes,
+            } => self.on_hashes(sender, req, index, last, hashes, now),
+            Packet::Part {
+                req,
+                index,
+                last,
+                data,
+            } => self.on_part(sender, req, index, last, data, now),
+            Packet::Deny { req } => self.on_deny(sender, req, now),
+            Packet::Challenge {
+                req,
+                channel,
+                nonce,
+            } => self.on_challenge(sender, req, channel, &nonce, now),
         }
     }
 

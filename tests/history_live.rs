@@ -77,6 +77,7 @@ fn history_config(dir: &Path, name: &str) -> Arc<WebhookConfig> {
             retention_days: 7,
             max_messages_per_channel: 100,
             database: Some(dir.join("history.sqlite3")),
+            backfill: true,
         }),
         plugins: None,
         voice: Default::default(),

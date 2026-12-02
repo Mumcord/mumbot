@@ -355,6 +355,14 @@ impl HistoryLink for Arc<BotApi> {
         bot.handle().query_permissions(channel)?;
         Ok(())
     }
+
+    async fn alive(&self) -> bool {
+        // The lock is released before the wait: the answer may take a while.
+        match self.current_handle().await {
+            Some(handle) => handle.ping().await.is_some(),
+            None => false,
+        }
+    }
 }
 
 /// The plugins module's view of the bot (`src/plugins/`).
