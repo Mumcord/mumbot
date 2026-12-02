@@ -31,6 +31,12 @@ use crate::history::wire::{self, Hash, MAX_MESSAGES, Packet, WireMessage};
 pub const SKEW_MS: i64 = 5000;
 /// How long `avail` answers are collected.
 const DISCOVER_MS: i64 = 1500;
+/// A holder's clock within this of the bot's is left alone: the content hashes already match
+/// copies stamped in neighbouring seconds.
+const CLOCK_TOLERANCE_MS: i64 = 1000;
+/// A holder's clock off by more than this is not used: no message that old is synced, so the
+/// clock is broken rather than skewed.
+const MAX_CLOCK_OFFSET_MS: i64 = MAX_AGE_MS;
 /// A holder that does not continue its hash list within this time is dropped.
 const LIST_TIMEOUT_MS: i64 = 15_000;
 /// A holder that stops sending messages for this long is dropped.
@@ -106,7 +112,8 @@ enum Stage {
     Discover {
         req: u32,
         until: i64,
-        offers: Vec<(u32, u32)>,
+        /// Session, message count and clock offset (see [`clock_offset`]) of each holder.
+        offers: Vec<(u32, u32, i64)>,
     },
     Transfer {
         holders: Vec<Holder>,
@@ -152,6 +159,8 @@ impl Known {
 struct Holder {
     session: u32,
     req: u32,
+    /// How far its clock is ahead of the bot's (see [`clock_offset`]).
+    offset: i64,
     deadline: i64,
     /// One proof per request: a holder cannot collect more by repeating its challenge.
     proved: bool,
@@ -472,20 +481,26 @@ impl Core {
         };
         let (channel, from, to) = (job.channel, job.from, job.to);
         // Messages of a holder without a certificate could not be attributed (FR-6.8).
-        let mut offers: Vec<(u32, u32)> = offers
+        let mut offers: Vec<(u32, u32, i64)> = offers
             .iter()
             .copied()
-            .filter(|&(session, _)| self.cert(session).is_some())
+            .filter(|&(session, _, _)| self.cert(session).is_some())
             .collect();
-        offers.sort_by_key(|&(session, count)| (Reverse(count), session));
+        offers.sort_by_key(|&(session, count, _)| (Reverse(count), session));
         offers.truncate(MAX_HOLDERS);
         if offers.is_empty() {
             self.finish_attempt(now);
             return;
         }
-        let known = self.known_messages(&job.key, from, to);
+        // Corrected times of a skewed holder may fall outside the asked gap.
+        let spread = offers
+            .iter()
+            .map(|&(_, _, offset)| offset.abs())
+            .max()
+            .unwrap_or(0);
+        let known = self.known_messages(&job.key, from, to, spread);
         let mut holders = Vec::new();
-        for (session, _) in offers {
+        for (session, _, offset) in offers {
             let req = self.take_req();
             self.outbox.push(
                 vec![session],
@@ -499,6 +514,7 @@ impl Core {
             holders.push(Holder {
                 session,
                 req,
+                offset,
                 deadline: now + LIST_TIMEOUT_MS,
                 proved: false,
                 state: HolderState::Listing {
@@ -516,12 +532,13 @@ impl Core {
         }
     }
 
-    /// The stored messages around `[from, to)`.
-    fn known_messages(&self, key: &str, from: i64, to: i64) -> Known {
+    /// The stored messages around `[from, to)`, widened by `spread` for skewed holder clocks.
+    fn known_messages(&self, key: &str, from: i64, to: i64, spread: i64) -> Known {
+        let margin = SKEW_MS + 1000 + spread;
         let rows = self.store.messages_between(
             key,
-            from - SKEW_MS - 1000,
-            to.saturating_add(SKEW_MS + 1000),
+            from - margin,
+            to.saturating_add(margin),
             self.config.max_messages_per_channel,
         );
         let mut known = Known::default();
@@ -597,7 +614,16 @@ impl Core {
         }
     }
 
-    pub(super) fn on_availability(&mut self, sender: u32, req: u32, channel: u32, count: u32) {
+    /// A holder's summary, with its clock `holder_now` if it sends one, received at `now`.
+    pub(super) fn on_availability(
+        &mut self,
+        sender: u32,
+        req: u32,
+        channel: u32,
+        count: u32,
+        holder_now: Option<i64>,
+        now: i64,
+    ) {
         if let Some(Job {
             channel: c,
             stage: Stage::Discover { req: r, offers, .. },
@@ -606,9 +632,9 @@ impl Core {
             && *r == req
             && *c == channel
             && count > 0
-            && !offers.iter().any(|&(s, _)| s == sender)
+            && !offers.iter().any(|&(s, _, _)| s == sender)
         {
-            offers.push((sender, count));
+            offers.push((sender, count, clock_offset(holder_now, now)));
         }
     }
 
@@ -655,7 +681,7 @@ impl Core {
     /// A person left: nothing more comes from them.
     pub(super) fn holder_left(&mut self, session: u32, now: i64) {
         match self.backfill.job.as_mut().map(|j| &mut j.stage) {
-            Some(Stage::Discover { offers, .. }) => offers.retain(|&(s, _)| s != session),
+            Some(Stage::Discover { offers, .. }) => offers.retain(|&(s, _, _)| s != session),
             Some(Stage::Transfer { holders, .. }) => {
                 for holder in holders.iter_mut().filter(|h| h.session == session) {
                     holder.state = HolderState::Dropped;
@@ -709,9 +735,13 @@ impl Core {
         let Some(job) = self.backfill.job.as_mut() else {
             return;
         };
-        let Stage::Transfer { known, .. } = &mut job.stage else {
+        let Stage::Transfer { known, holders, .. } = &mut job.stage else {
             return;
         };
+        let offset = holders
+            .iter()
+            .find(|h| h.session == sender)
+            .map_or(0, |h| h.offset);
         let asked = u32::try_from(wanted.len()).unwrap_or(u32::MAX);
         let origin = self.state.users.get(&sender).and_then(|user| {
             Some(Origin {
@@ -747,18 +777,21 @@ impl Core {
                 continue;
             }
             job.oldest = Some(job.oldest.map_or(message.ts, |o| o.min(message.ts)));
-            if known.contains(&hash, &content) {
+            // The holder's hashes use its clock; what is stored uses the bot's.
+            let sent_at = message.ts - offset;
+            let content = Content { sent_at, ..content };
+            if known.contains(&content_hash(&content), &content) {
                 continue;
             }
             known.add_hashes(&content);
-            texts.push((text_key(&content), message.ts));
+            texts.push((text_key(&content), sent_at));
             accepted.push((
                 hash,
                 Record {
                     channel: job.key.clone(),
                     sender_name: message.n,
                     sender_cert: message.h,
-                    sent_at: message.ts,
+                    sent_at,
                     body: message.b,
                 },
             ));
@@ -780,6 +813,22 @@ impl Core {
         {
             tracing::warn!(%error, "history: trimming a channel failed");
         }
+    }
+}
+
+/// How far a holder's clock is ahead of the bot's (negative: behind), from the clock
+/// `holder_now` it sent with its summary, received at `now`. Includes the summary's way through
+/// the server, far below [`SKEW_MS`]. 0 for holders that send no clock, for clocks within
+/// [`CLOCK_TOLERANCE_MS`] and for clocks off by more than [`MAX_CLOCK_OFFSET_MS`].
+fn clock_offset(holder_now: Option<i64>, now: i64) -> i64 {
+    let Some(holder_now) = holder_now else {
+        return 0;
+    };
+    let offset = holder_now.saturating_sub(now);
+    if (CLOCK_TOLERANCE_MS + 1..=MAX_CLOCK_OFFSET_MS).contains(&offset.saturating_abs()) {
+        offset
+    } else {
+        0
     }
 }
 
