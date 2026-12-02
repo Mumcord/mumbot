@@ -6,7 +6,7 @@
 //! the send time rounded down to the second and the normalized body. Mumble has no server
 //! timestamps, so every client stamps messages with its own receive time; two clients see the
 //! same message a few milliseconds apart and may round to neighbouring seconds; requesters
-//! compare with ±1 s, so a holder only sends the hash of its own stamp.
+//! compare with ±1 s ([`variants`]), so a holder only sends the hash of its own stamp.
 //! The body is reduced to its text (tags removed, common entities decoded, whitespace
 //! collapsed), so different sanitizer versions on both sides still agree.
 
@@ -16,6 +16,8 @@ use super::wire::{HASH_LEN, Hash};
 
 /// Prefix that versions the hash input.
 const DOMAIN: &[u8] = b"mumcord-history-v1";
+/// Prefix of [`text_key`], kept apart from the content hashes.
+const TEXT_DOMAIN: &[u8] = b"mumcord-history-text-v1";
 
 /// What identifies a message for deduplication.
 pub struct Content<'a> {
@@ -33,6 +35,27 @@ pub fn content_hash(content: &Content<'_>) -> Hash {
         &normalize(content.body),
         content.sent_at.div_euclid(1000),
     )
+}
+
+/// The hashes of a message at the second before, of and after its send time: what a
+/// requester compares with, because two clients may stamp one message in neighbouring seconds.
+pub fn variants(content: &Content<'_>) -> [Hash; 3] {
+    let body = normalize(content.body);
+    let second = content.sent_at.div_euclid(1000);
+    [-1, 0, 1].map(|d| hash_at(content, &body, second + d))
+}
+
+/// A message without its time: channel, sender and normalized body. Clients whose clocks are
+/// off by more than [`variants`] covers stamp the same message seconds apart; the backfill
+/// compares this key within a small time window to catch those duplicates. Never sent, so
+/// unlike Mumcord's it needs no image handling: the bot stores no image references.
+pub fn text_key(content: &Content<'_>) -> Hash {
+    digest(&[
+        TEXT_DOMAIN,
+        content.channel.as_bytes(),
+        sender(content).as_bytes(),
+        normalize(content.body).as_bytes(),
+    ])
 }
 
 fn sender(content: &Content<'_>) -> String {
