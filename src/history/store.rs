@@ -5,11 +5,12 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
 
-/// Schema version in `PRAGMA user_version`; a later change migrates from it.
-const SCHEMA_VERSION: i64 = 1;
+/// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
+/// backfilled messages and the table `channel_state`.
+const SCHEMA_VERSION: i64 = 2;
 
 /// One recorded channel message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,28 @@ pub struct Summary {
     pub newest: Option<i64>,
 }
 
+/// Who supplied a backfilled message (spec 06, FR-6.16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub name: String,
+    /// SHA-1 hex of the holder's certificate.
+    pub cert: String,
+}
+
+/// The time span of a recorded channel the bot missed and still asks others for (FR-6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub from: i64,
+    /// When the bot started receiving the channel again.
+    pub to: i64,
+    /// Attempts of the retry plan already made.
+    pub attempts: u32,
+}
+
+/// A message's send time and, if it was backfilled, who supplied it and when.
+#[cfg(test)]
+pub type Sourced = (i64, Option<(Origin, i64)>);
+
 pub struct Store {
     conn: Connection,
 }
@@ -55,20 +78,60 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS message (
-                 id INTEGER PRIMARY KEY,
-                 channel TEXT NOT NULL,
-                 sent_at INTEGER NOT NULL,
-                 sender_name TEXT NOT NULL,
-                 sender_cert TEXT,
-                 body TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS message_channel_time ON message (channel, sent_at);",
-        )?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "the history database has schema version {version}, this mumbot knows up to \
+                 {SCHEMA_VERSION}: it was written by a newer mumbot"
+            );
+        }
+        // One transaction per step, so a migration runs completely or not at all.
+        if version < 1 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS message (
+                     id INTEGER PRIMARY KEY,
+                     channel TEXT NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     sender_name TEXT NOT NULL,
+                     sender_cert TEXT,
+                     body TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS message_channel_time ON message (channel, sent_at);
+                 PRAGMA user_version = 1;",
+            )?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            let tx = conn.transaction()?;
+            // An older mumbot that opened the file in between set the version back to 1 and
+            // left the columns in place.
+            let migrated: bool = tx.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('message') WHERE name = 'origin_name'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !migrated {
+                tx.execute_batch(
+                    "ALTER TABLE message ADD COLUMN origin_name TEXT;
+                     ALTER TABLE message ADD COLUMN origin_cert TEXT;
+                     ALTER TABLE message ADD COLUMN backfilled_at INTEGER;",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS channel_state (
+                     channel TEXT PRIMARY KEY,
+                     live_until INTEGER NOT NULL,
+                     gap_from INTEGER,
+                     gap_to INTEGER,
+                     gap_attempts INTEGER NOT NULL DEFAULT 0
+                 );
+                 PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 
@@ -85,6 +148,126 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Stores a message `origin` supplied at `now`; `record.sent_at` is the holder's send time
+    /// (FR-6.15, FR-6.16).
+    pub fn insert_backfilled(&self, record: &Record, origin: &Origin, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO message
+                 (channel, sent_at, sender_name, sender_cert, body,
+                  origin_name, origin_cert, backfilled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.channel,
+                record.sent_at,
+                record.sender_name,
+                record.sender_cert,
+                record.body,
+                origin.name,
+                origin.cert,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Until when the bot received `channel` live, and its open gap (FR-6.3, FR-6.6). `None`
+    /// for a channel never recorded before.
+    pub fn channel_state(&self, channel: &str) -> Result<Option<(i64, Option<Gap>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT live_until, gap_from, gap_to, gap_attempts FROM channel_state
+                 WHERE channel = ?1",
+                [channel],
+                |row| {
+                    let (from, to): (Option<i64>, Option<i64>) = (row.get(1)?, row.get(2)?);
+                    let attempts: u32 = row.get(3)?;
+                    let gap = from.zip(to).map(|(from, to)| Gap { from, to, attempts });
+                    Ok((row.get(0)?, gap))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Stores that `channel` is received live at `now`, together with its open gap.
+    pub fn set_channel_state(&self, channel: &str, now: i64, gap: Option<&Gap>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO channel_state (channel, live_until, gap_from, gap_to, gap_attempts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (channel) DO UPDATE SET
+                 live_until = excluded.live_until, gap_from = excluded.gap_from,
+                 gap_to = excluded.gap_to, gap_attempts = excluded.gap_attempts",
+            params![
+                channel,
+                now,
+                gap.map(|g| g.from),
+                gap.map(|g| g.to),
+                gap.map_or(0, |g| g.attempts)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Refreshes the "live until" time of a channel that already has one.
+    pub fn set_live_until(&self, channel: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channel_state SET live_until = ?2 WHERE channel = ?1",
+            params![channel, now],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces or closes (`None`) the open gap of a channel.
+    pub fn set_gap(&self, channel: &str, gap: Option<&Gap>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channel_state SET gap_from = ?2, gap_to = ?3, gap_attempts = ?4
+             WHERE channel = ?1",
+            params![
+                channel,
+                gap.map(|g| g.from),
+                gap.map(|g| g.to),
+                gap.map_or(0, |g| g.attempts)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets the "live until" time and gap of every channel not in `recorded`: a channel
+    /// that is recorded again later starts without a gap (FR-6.5, FR-6.6).
+    pub fn forget_channels_except(&self, recorded: &[String]) -> Result<()> {
+        let mut stmt = self.conn.prepare("SELECT channel FROM channel_state")?;
+        let stored: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for channel in stored.iter().filter(|c| !recorded.contains(c)) {
+            self.conn
+                .execute("DELETE FROM channel_state WHERE channel = ?1", [channel])?;
+        }
+        Ok(())
+    }
+
+    /// The send time of `channel`'s messages, oldest first, with origin and storing time for
+    /// backfilled ones.
+    #[cfg(test)]
+    pub fn origins(&self, channel: &str) -> Result<Vec<Sourced>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sent_at, origin_name, origin_cert, backfilled_at FROM message
+             WHERE channel = ?1 ORDER BY sent_at, id",
+        )?;
+        let rows = stmt.query_map([channel], |row| {
+            let name: Option<String> = row.get(1)?;
+            let cert: Option<String> = row.get(2)?;
+            let at: Option<i64> = row.get(3)?;
+            let origin = name
+                .zip(cert)
+                .zip(at)
+                .map(|((name, cert), at)| (Origin { name, cert }, at));
+            Ok((row.get(0)?, origin))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The newest `limit` messages of `channel` sent in `[from, to)`, oldest first (as
@@ -261,5 +444,129 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let reopened = Store::open(&path).expect("reopen");
         assert_eq!(reopened.range_summary("Lobby", 0, 10).expect("s").count, 1);
+    }
+
+    #[test]
+    fn a_version_1_database_is_migrated_once_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.sqlite3");
+        // The schema exactly as mumbot 0.6 wrote it.
+        let old = Connection::open(&path).expect("open");
+        old.execute_batch(
+            "CREATE TABLE message (
+                 id INTEGER PRIMARY KEY,
+                 channel TEXT NOT NULL,
+                 sent_at INTEGER NOT NULL,
+                 sender_name TEXT NOT NULL,
+                 sender_cert TEXT,
+                 body TEXT NOT NULL
+             );
+             CREATE INDEX message_channel_time ON message (channel, sent_at);
+             INSERT INTO message (channel, sent_at, sender_name, sender_cert, body)
+                 VALUES ('Lobby', 10, 'Alice', 'aa', 'one'), ('Lobby', 20, 'Bob', NULL, 'two');
+             PRAGMA user_version = 1;",
+        )
+        .expect("version 1");
+        drop(old);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).expect("migrate, then reopen");
+            let rows = store.messages_between("Lobby", 0, 100, 10).expect("rows");
+            assert_eq!(rows[0], record("Lobby", 10, "one"));
+            assert_eq!(bodies(&rows), ["one", "two"]);
+            assert_eq!(rows[1].sender_cert, None);
+            assert_eq!(
+                store.origins("Lobby").expect("origins"),
+                [(10, None), (20, None)],
+                "existing rows have no origin"
+            );
+            assert_eq!(store.channel_state("Lobby").expect("state"), None);
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("version");
+            assert_eq!(version, 2);
+        }
+
+        // A downgrade in between sets the version back; the next upgrade must still work.
+        let downgraded = Connection::open(&path).expect("open");
+        downgraded
+            .pragma_update(None, "user_version", 1)
+            .expect("version");
+        drop(downgraded);
+        let store = Store::open(&path).expect("upgrade again");
+        assert_eq!(store.origins("Lobby").expect("origins").len(), 2);
+    }
+
+    #[test]
+    fn a_database_of_a_newer_mumbot_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.sqlite3");
+        let newer = Connection::open(&path).expect("open");
+        newer
+            .pragma_update(None, "user_version", 3)
+            .expect("version");
+        drop(newer);
+        assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn backfilled_messages_keep_their_origin_and_sort_by_send_time() {
+        let store = Store::in_memory().expect("store");
+        store.insert(&record("Lobby", 30, "live")).expect("insert");
+        let origin = Origin {
+            name: "Holder".to_owned(),
+            cert: "bb".to_owned(),
+        };
+        store
+            .insert_backfilled(&record("Lobby", 20, "missed"), &origin, 99)
+            .expect("insert");
+        let rows = store.messages_between("Lobby", 0, 100, 10).expect("rows");
+        assert_eq!(bodies(&rows), ["missed", "live"]);
+        assert_eq!(
+            store.origins("Lobby").expect("origins"),
+            [(20, Some((origin, 99))), (30, None)]
+        );
+    }
+
+    #[test]
+    fn live_until_and_the_open_gap_are_kept_per_channel() {
+        let store = Store::in_memory().expect("store");
+        assert_eq!(store.channel_state("Lobby").expect("state"), None);
+        // Refreshing a channel never stored changes nothing: it has no gap to measure.
+        store.set_live_until("Lobby", 5).expect("refresh");
+        assert_eq!(store.channel_state("Lobby").expect("state"), None);
+
+        store.set_channel_state("Lobby", 10, None).expect("set");
+        store.set_live_until("Lobby", 20).expect("refresh");
+        assert_eq!(
+            store.channel_state("Lobby").expect("state"),
+            Some((20, None))
+        );
+        let gap = Gap {
+            from: 15,
+            to: 40,
+            attempts: 2,
+        };
+        store
+            .set_channel_state("Lobby", 40, Some(&gap))
+            .expect("set");
+        store
+            .set_channel_state("Raid", 40, Some(&gap))
+            .expect("set");
+        assert_eq!(
+            store.channel_state("Lobby").expect("state"),
+            Some((40, Some(gap)))
+        );
+        store.set_gap("Lobby", None).expect("close");
+        assert_eq!(
+            store.channel_state("Lobby").expect("state"),
+            Some((40, None))
+        );
+        store
+            .forget_channels_except(&["Lobby".to_owned()])
+            .expect("forget");
+        assert_eq!(store.channel_state("Raid").expect("state"), None);
+        assert!(store.channel_state("Lobby").expect("state").is_some());
     }
 }
