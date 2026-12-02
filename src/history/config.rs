@@ -1,4 +1,4 @@
-//! The `[history]` section of the bot's config file (spec 04, FR-4.2).
+//! The `[history]` section of the bot's config file (spec 04, FR-4.2; spec 06, FR-6.1).
 
 use std::path::PathBuf;
 
@@ -29,6 +29,14 @@ pub struct HistoryConfig {
     /// SQLite file; defaults to `history.sqlite3` in the bot's data directory.
     #[serde(default)]
     pub database: Option<PathBuf>,
+    /// Whether the bot asks Mumcord users for the messages it missed while it was offline
+    /// (spec 06, FR-6.1).
+    #[serde(default = "default_backfill")]
+    pub backfill: bool,
+}
+
+fn default_backfill() -> bool {
+    true
 }
 
 fn default_retention_days() -> u32 {
@@ -100,6 +108,9 @@ mod tests {
         assert_eq!(config.retention_days, 7);
         assert_eq!(config.max_messages_per_channel, 5000);
         assert!(!config.records_all());
+        assert!(config.backfill, "backfill is on unless switched off");
+        let off = parse("channels = [\"Lobby\"]\nbackfill = false").expect("off");
+        assert!(!off.backfill);
         assert_eq!(
             config.database_path(Some(std::path::Path::new("/data"))),
             PathBuf::from("/data/history.sqlite3")

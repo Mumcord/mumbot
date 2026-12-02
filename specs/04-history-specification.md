@@ -23,7 +23,7 @@ The history module is a peer that is always there: the bot stays on the server, 
 ### 2.2 Out of scope / later
 
 - An HTTP API for reading, searching or exporting the history (open question in #2): later, as its own decision.
-- The requester side: the bot does not fill its own gaps from Mumcord clients after downtime.
+- The requester side: the bot does not fill its own gaps from Mumcord clients after downtime. Specified later in `specs/06-history-backfill-specification.md` (issue #90).
 - Purging one person's messages on request (not asked for in #2). Operators can delete the database file; retention removes everything after at most 7 days.
 - Edited or deleted messages: Mumcord has no message editing or deletion over the network today, so there is nothing to follow. "Clear history" in Mumcord is local; Mumcord itself keeps cleared messages from coming back through the sync (it asks only after the clear and drops anything older), so the bot needs nothing for it. When Mumcord adds edits or deletions, the bot has to follow in a new spec.
 - Downloading or storing image files: only what is in the message HTML is kept.

@@ -39,7 +39,7 @@ same in the official Mumble client and in [Mumcord](https://github.com/Mumcord/m
 | **Load test** | Fills a local test server with up to 1000 users, with churn, chat and talkers. | tester, from source | [cli.md](docs/cli.md#load-test) |
 | **`music`** | Plays MP3s (from a media folder, an upload or an allowed URL) as voice into a channel, with a queue, skip, stop and volume over an HTTP API. | main + tester | [music.md](docs/music.md) |
 | **`plugins`** | Stays online and suggests the Mumcord plugins your community uses to every Mumcord client that joins. | main + tester | [plugins.md](docs/plugins.md) |
-| **`history`** | Stays online, records the chat of the channels you choose and hands it to Mumcord clients that were offline (history sync). | main + tester | [history.md](docs/history.md) |
+| **`history`** | Stays online, records the chat of the channels you choose and hands it to Mumcord clients that were offline (history sync). After its own downtime it asks them for what it missed. | main + tester | [history.md](docs/history.md) |
 
 > [!NOTE]
 > What changed in each release is in the [changelog](CHANGELOG.md); the
@@ -265,6 +265,9 @@ key, default and variable: [docs/configuration.md](docs/configuration.md); a com
 - Records only the channels you list (`[history] channels`), never private messages, never voice.
 - Keeps messages at most 7 days (`retention_days`, 1 to 7) and the newest 5000 per channel
   (`max_messages_per_channel`); older ones are deleted. Its comment tells everyone what it records.
+- After downtime it asks Mumcord users who share their history for the messages it missed and
+  stores them with a note of who supplied them. These are second-hand and unsigned; switch it
+  off with `backfill = false` ([details](docs/history.md#filling-gaps-after-downtime)).
 - Set `server.server_cert_sha256`: it hands out recorded chat, and with the pin it refuses any
   other server.
 - The SQLite file is readable only by the bot's user; chat texts never go into logs.

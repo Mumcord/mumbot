@@ -138,6 +138,7 @@ and who gets it: [history.md](history.md).
 | `retention_days` | number | `7` | | Days a message is kept, 1 to 7 (history sync never asks for older messages). |
 | `max_messages_per_channel` | number | `5000` | | Newest messages kept per channel, 1 to 100000. |
 | `database` | path | `history.sqlite3` in the data directory | | SQLite file with the recorded messages; created readable only by the bot's user. Use one per server. |
+| `backfill` | `true` or `false` | `true` | | After downtime the bot asks Mumcord users who share their history for the messages it missed in the recorded channels, and stores them with a note of who supplied them ([history.md](history.md#filling-gaps-after-downtime)). `false`: the bot never asks and ignores every answer. |
 
 ## `[plugins]`: the plugins bot
 

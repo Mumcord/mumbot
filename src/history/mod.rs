@@ -1,6 +1,8 @@
 //! History module: records the chat of the configured channels and answers Mumcord's history
 //! sync (mumcord FR-1.60) like a Mumcord client that shares its history, so Mumcord users who
-//! were offline can load what they missed. Spec: `specs/04-history-specification.md`.
+//! were offline can load what they missed. Spec: `specs/04-history-specification.md`. After
+//! its own downtime the bot asks the same way for what it missed
+//! (`specs/06-history-backfill-specification.md`).
 //!
 //! Nothing is added to or required by the Mumble server: the bot sits in a channel, listens to
 //! the other recorded channels, stores what it receives in a local SQLite file ([`store`]) and
@@ -32,6 +34,12 @@ use crate::Bot;
 const TICK: Duration = Duration::from_millis(100);
 /// How often the retention runs (FR-4.7).
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the bot checks that the server still answers and stores until when it received
+/// its channels live (FR-6.3: at least once a minute).
+const ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest wait for the server's answer to that check; the answer can take until the
+/// connection's next keep-alive ping (every 5 s).
+const ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The narrow view of the bot the module needs.
 pub trait HistoryLink {
@@ -42,6 +50,9 @@ pub trait HistoryLink {
     /// Asks the server for the bot's own permissions in `channel`; the answer arrives as
     /// [`Event::PermissionsUpdated`].
     fn query_permissions(&self, channel: u32) -> impl Future<Output = Result<()>> + Send;
+    /// Whether the server answers a ping now: events alone do not tell on a quiet server, and
+    /// a silently lost connection is noticed only much later.
+    fn alive(&self) -> impl Future<Output = bool> + Send;
 }
 
 /// Unix milliseconds of the bot's clock: Mumble has no server timestamps.
@@ -81,6 +92,21 @@ pub async fn run<L: HistoryLink>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut prune = tokio::time::interval(PRUNE_INTERVAL);
     prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The check waits for the server, so it runs beside the loop and reports when the server
+    // last answered; recording and answering never wait for it.
+    let (confirmed, mut confirmations) = tokio::sync::mpsc::channel::<i64>(1);
+    let checks = async {
+        loop {
+            tokio::time::sleep(ALIVE_INTERVAL).await;
+            if confirm_alive(&link).await {
+                // A full channel means the loop has not taken the last time yet.
+                let _ = confirmed.try_send(now_millis());
+            }
+        }
+    };
+    tokio::pin!(checks);
+    // When the core took over the current login.
+    let mut synced_at = 0;
     // The protocol does not announce the channels and people already there at login, so the
     // core takes a snapshot after every login (and after missed events).
     let mut synced = false;
@@ -119,13 +145,20 @@ pub async fn run<L: HistoryLink>(
                     tracing::warn!(missed, "history: fell behind the event stream, resyncing");
                     synced = false;
                 }
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                Err(broadcast::error::RecvError::Closed) => {
+                    // The bot shuts down: store the live time once more (FR-6.3).
+                    if synced && confirm_alive(&link).await {
+                        blocking(&core, |core| core.alive(now_millis())).await?;
+                    }
+                    return Ok(());
+                }
             },
             _ = tick.tick() => {
                 if !synced
                     && let Some(state) = link.state().await.filter(|s| s.session.is_some())
                 {
-                    blocking(&core, move |core| core.resync(&state, now_millis())).await?;
+                    synced_at = now_millis();
+                    blocking(&core, move |core| core.resync(&state, synced_at)).await?;
                     synced = true;
                 }
                 let (queries, outgoing) = blocking(&core, |core| {
@@ -147,8 +180,24 @@ pub async fn run<L: HistoryLink>(
                 }
             }
             _ = prune.tick() => blocking(&core, |core| core.prune(now_millis())).await?,
+            () = &mut checks => {}
+            Some(at) = confirmations.recv() => {
+                // Only for the login the core describes: after it took that login over, and
+                // with every event handled, because a pending one may be the end of that
+                // connection while the server answered on the next one.
+                if synced && at >= synced_at && events.is_empty() {
+                    blocking(&core, move |core| core.alive(at)).await?;
+                }
+            }
         }
     }
+}
+
+/// Whether the server answered a ping within [`ALIVE_TIMEOUT`].
+async fn confirm_alive<L: HistoryLink>(link: &L) -> bool {
+    tokio::time::timeout(ALIVE_TIMEOUT, link.alive())
+        .await
+        .unwrap_or(false)
 }
 
 /// After every login: listens to the recorded channels other than the own one and sets the
@@ -175,7 +224,8 @@ pub fn announce(bot: &Bot, config: &HistoryConfig) -> Result<()> {
     bot.set_comment(&notice(config, &names))
 }
 
-/// The comment that tells everyone what the bot records (FR-4.17).
+/// The comment that tells everyone what the bot records (FR-4.17) and that it asks for what
+/// it missed (FR-6.21).
 pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
     let which = if config.records_all() && config.exclude.is_empty() {
         "all channels".to_owned()
@@ -189,10 +239,16 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
             .join(", ")
     };
     let days = config.retention_days;
+    let backfill = if config.backfill {
+        " After downtime the bot asks Mumcord users who share their history for the messages it \
+         missed in these channels."
+    } else {
+        ""
+    };
     format!(
         "<b>History bot</b><br>This bot records the chat of {which}, so Mumcord users can load \
          messages from before they joined (history sync). Messages are kept for {days} day{} \
-         (at most {} per channel). Private messages and voice are never recorded.",
+         (at most {} per channel). Private messages and voice are never recorded.{backfill}",
         if days == 1 { "" } else { "s" },
         config.max_messages_per_channel,
     )

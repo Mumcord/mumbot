@@ -699,6 +699,7 @@ async fn the_history_module_does_not_keep_the_announcement_from_clients() {
         retention_days: 7,
         max_messages_per_channel: 100,
         database: Some(dir.path().join("history.sqlite3")),
+        backfill: true,
     });
     register_announcer(dir.path(), &bot_name, &alice).await;
     let running = tokio::spawn(modules::run(Arc::new(config), VoiceSettings::default()));

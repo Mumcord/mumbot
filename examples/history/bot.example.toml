@@ -25,3 +25,6 @@ retention_days = 7
 max_messages_per_channel = 5000
 # The database lives in the data volume next to the bot's certificate.
 database = "/data/history.sqlite3"
+# After downtime the bot asks Mumcord users who share their history for the messages it missed
+# and stores them with a note of who supplied them (docs/history.md). false = never ask.
+# backfill = true

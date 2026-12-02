@@ -55,8 +55,8 @@ fn input(nonce: &Nonce, channel: u32, requester_cert: &str, answerer_cert: &str)
     data
 }
 
-/// The requester's proofs: one per token, at most [`MAX_PROOFS`]. The bot never requests; this
-/// is the Mumcord side, used to test the bot.
+/// The requester's proofs: one per token, at most [`MAX_PROOFS`]. The bot sends them for its
+/// own backfill requests (spec 06, FR-6.20).
 pub fn prove(
     tokens: &[String],
     nonce: &Nonce,
