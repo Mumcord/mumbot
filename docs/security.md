@@ -12,6 +12,7 @@ What mumbot protects, what it does not (yet), and what an operator has to take c
 | Secrets in files | `bot.toml`, `.env` and certificates are git-ignored; only placeholders in the repository. |
 | Logs | Request metadata only: no keys, no passwords, no message texts. |
 | Recorded chat | Only the history bot stores messages: channel messages of the listed channels, in an owner-only SQLite file, at most 7 days ([history.md](history.md)). Never private messages or voice. Locked channels are shared only with people inside them, after a password proof when the bot holds channel passwords ([history.md](history.md#locked-channels)). |
+| Second-hand chat | After downtime the history bot asks Mumcord users for the messages it missed (`backfill`, on by default). These messages are unsigned and second-hand: a modified client can answer with invented ones, and the bot serves them on. Only the time the bot was offline is accepted, and every such message keeps the name and certificate hash of who supplied it, so it can be traced and deleted ([history.md](history.md#filling-gaps-after-downtime)). `backfill = false` switches the asking off. |
 | Docker | Non-root user (uid 10001); the examples add a read-only root filesystem, no capabilities and `no-new-privileges`. |
 
 ## API keys

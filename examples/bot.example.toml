@@ -53,3 +53,4 @@ channels = ["Lobby"]
 # retention_days = 7
 # max_messages_per_channel = 5000
 # database = "history.sqlite3"
+# backfill = true

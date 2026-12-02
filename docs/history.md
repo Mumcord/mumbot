@@ -45,10 +45,18 @@ means every channel). For each message the bot stores one row in its SQLite file
 | Field | Content |
 | --- | --- |
 | channel | The channel's path below the root, for example `Lobby` or `Lobby/Sub`. |
-| sent_at | When the bot received the message (Unix milliseconds); Mumble has no server timestamps. |
+| sent_at | When the bot received the message (Unix milliseconds); Mumble has no server timestamps. For a [backfilled](#filling-gaps-after-downtime) message: the send time the holder supplied, so the message sorts into its real place. |
 | sender_name | The sender's name at that moment. |
 | sender_cert | The SHA-1 hash of the sender's client certificate, if they have one. |
 | body | The message HTML exactly as received: text, formatting, links, quotes and replies, and image references (`<img src="…">`). |
+| origin_name | Empty for messages the bot recorded itself. For a backfilled message: the name of the person whose client supplied it. |
+| origin_cert | Empty for recorded messages. For a backfilled message: the SHA-1 hash of that person's client certificate. |
+| backfilled_at | Empty for recorded messages. For a backfilled message: when the bot stored it (Unix milliseconds). |
+
+Next to the messages the bot keeps one row per recorded channel in the table `channel_state`:
+until when it received the channel live (`live_until`) and the gap it still asks others for
+(`gap_from`, `gap_to`, `gap_attempts`). An older database is upgraded at the first start of the
+new version; all messages are kept.
 
 Never recorded:
 
@@ -74,12 +82,86 @@ To delete everything at once, stop the bot and delete the database file (and its
 `-shm` files next to it). Taking a channel off the list stops recording it; its rows are deleted
 by the retention within `retention_days`.
 
+## Filling gaps after downtime
+
+While the bot is offline (maintenance, crash, network loss), people keep chatting and the bot
+misses those messages. When it is back, it asks the Mumcord users on the server for them, the
+same way a Mumcord client asks another client (history sync, packet version 1). Nothing changes
+in Mumcord or on the Mumble server. Switch it off with `backfill = false` in `[history]`; the
+bot then never asks and ignores every answer.
+
+**What it asks for**
+
+- Only the recorded channels (`channels` minus `exclude`) that it receives live again, and only
+  the time it was really away: from the last moment the server answered it (stored at least
+  once a minute, minus 5 seconds of clock tolerance) to the moment it received the channel
+  again. Never further back than `retention_days`, and never more than 7 days.
+- A channel the bot has never recorded before (first start, a channel newly added to
+  `channels`, a renamed channel, a deleted database) has no gap: nothing is asked.
+- Only people with "Share my channel history" switched on in Mumcord answer, and only for
+  messages from before the bot's current session. Another history bot on the same server
+  answers too: two bots fill each other's gaps.
+
+**When it asks**
+
+- 10 seconds after every login (start and reconnect), then again 10 minutes, 1 hour, 6 hours
+  and 24 hours after it returned, for people who saw the missed messages but were not online
+  when the bot came back. After that the gap is closed. If the bot goes offline again before
+  that, the gap grows to the new return and the retries start again.
+- One channel after the other, at most one round every 20 seconds. A round is one small packet
+  to every user (`areq`), then a hash list from the up to 3 people with the most messages who
+  have a client certificate (`hreq`), then the messages the bot does not have yet (`get`). A
+  round carries at most 500 messages; an attempt runs at most 4 rounds (2000 messages) per
+  channel, and the next retry continues.
+- Recording and answering others go on while the bot asks.
+
+**What it stores**
+
+- A message is stored only if it answers the bot's own request to exactly that person, lies
+  inside the asked time span, is at most 8 KB, and has a well-formed sender. Everything else is
+  dropped and counted in the log line (`history: backfill asked for missed messages`, with
+  counts only).
+- Duplicates are recognized with Mumcord's rules: the same message stamped up to a second
+  apart, or the same sender and text within 5 seconds. A message the bot already has is never
+  stored twice.
+- A backfilled message keeps the holder's send time and gets the holder's name and certificate
+  hash as its origin (`origin_name`, `origin_cert`, `backfilled_at`). It is served to Mumcord
+  users exactly like a recorded message; Mumcord shows everything from the bot as coming from
+  the bot's history and cannot tell the two apart.
+- The retention applies unchanged.
+
+**The honest limit: backfilled messages are second-hand.** The bot did not see them itself, and
+nothing in Mumble or Mumcord is signed. Anyone on the server can run a modified client that
+answers the bot's question with invented messages under any sender name. The bot cannot detect
+this and afterwards hands those messages to everyone who asks. What limits it: only the time the
+bot was really offline is accepted, the attacker must be online and answering while the bot
+asks, at most 2000 messages per channel and attempt are taken, and every such message keeps who
+supplied it. If you do not accept the remaining risk, set `backfill = false`.
+
+To see what was backfilled and by whom, and to remove what one person supplied (stop the bot
+first, or use a second connection while it runs):
+
+```sql
+-- Who supplied how much
+SELECT origin_name, origin_cert, COUNT(*) FROM message
+WHERE origin_cert IS NOT NULL GROUP BY origin_cert, origin_name;
+
+-- Everything one holder supplied
+SELECT channel, datetime(sent_at / 1000, 'unixepoch'), sender_name, body FROM message
+WHERE origin_cert = '<certificate hash of the holder>' ORDER BY sent_at;
+
+-- Remove it
+DELETE FROM message WHERE origin_cert = '<certificate hash of the holder>';
+```
+
 ## Transparency
 
 After every login the bot sets its comment (what everyone sees when they look at the bot) to a
 fixed notice: which channels it records so Mumcord users can load messages from before they
-joined, how long messages are kept, and that private messages and voice are never recorded. The
-notice cannot be configured away. Choose a name that makes the purpose obvious, such as
+joined, how long messages are kept, and that private messages and voice are never recorded.
+Unless `backfill = false`, it also says that after downtime the bot asks Mumcord users who share
+their history for the messages it missed in these channels. The notice cannot be configured
+away. Choose a name that makes the purpose obvious, such as
 "History".
 
 ## Who gets the history
@@ -132,6 +214,15 @@ wire contract is Mumcord's `docs/history-sync.md`.
 A bot that only listens to a password channel is not inside it, so Mumcord does not send it a
 proof: to share a password channel's history, let the bot sit in it (`server.channel`). Older
 Mumcord versions do not answer challenges and get no history from a bot with passwords.
+
+**The bot as requester.** When the bot [fills its own gaps](#filling-gaps-after-downtime), the
+same rules apply to it from the other side. It asks for a locked channel only when that channel
+is the one it sits in (`server.channel`); a locked channel it merely listens to is never asked
+for, because holders would refuse. When a holder sends a challenge for the bot's own request,
+the bot answers with a proof (one HMAC per configured `[[token]]`, at most 16, once per request)
+only if it holds at least one password, has a client certificate, and the challenging holder is
+inside that channel; otherwise it gives up on that holder for this attempt. The password itself
+never travels.
 
 **Proof test vector.** `K = HMAC-SHA256(key = "mumcord.history.token.v1", token)`, then
 `proof = HMAC-SHA256(K, nonce ‖ channel id (u32 big endian) ‖ len ‖ requester cert hash ‖ len ‖
