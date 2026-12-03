@@ -5,6 +5,7 @@
 mod admin;
 mod chat;
 mod expect;
+pub mod history;
 mod user;
 mod voice;
 
@@ -30,6 +31,8 @@ pub enum Command {
     Expect(expect::Expect),
     #[command(flatten)]
     Voice(voice::Command),
+    #[command(flatten)]
+    History(history::Command),
     /// Wait a number of seconds (pacing in scripts).
     Sleep { seconds: f64 },
     /// Run subcommands from stdin, one per line (shell-like quoting, # comments), on one
@@ -128,6 +131,7 @@ async fn run(session: &mut Session, command: Command) -> Result<()> {
         Command::Admin(command) => admin::run(&session.bot, command).await,
         Command::Expect(expect) => expect::run(&session.bot, expect).await,
         Command::Voice(command) => voice::run(session, command).await,
+        Command::History(command) => history::run(&session.bot, command),
         Command::Sleep { seconds } => {
             tokio::time::sleep(secs(seconds)?).await;
             Ok(())
