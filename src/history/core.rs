@@ -30,15 +30,19 @@ use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 
 use super::config::HistoryConfig;
 use super::hash::{Content, content_hash};
+use super::images;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use super::store::{Record, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
 use crate::checks::resolve_channel;
+use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
 
 mod backfill;
+mod fast;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
+pub use fast::{FastReply, HIST2_FEATURE};
 
 /// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
 /// answers reach down to the floor of its config instead (FR-7.3).
@@ -47,8 +51,11 @@ pub const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const SERVE_TTL_MS: i64 = 60_000;
 /// Most answers prepared at the same time.
 pub const MAX_SERVES: usize = 3;
-/// Messages with a larger body (e.g. inline images) are neither recorded nor synced.
+/// Largest body as sent: with pictures in reference form when they are recorded (FR-7.30),
+/// complete on the v1 path (FR-7.32).
 pub const MAX_BODY: usize = 8 * 1024;
+/// Largest recorded message with its pictures inline (FR-7.30).
+pub const MAX_MESSAGE: usize = 1 << 20;
 /// Largest message stream of one answer.
 pub const MAX_STREAM: usize = 256 * 1024;
 /// Requests per person: refill rate per second and burst.
@@ -125,6 +132,10 @@ struct Peer {
     /// Channels this person receives live (in it or listening to it) and since when.
     live: HashMap<u32, i64>,
     budget: Bucket,
+    /// Requests over the fast link (FR-7.42).
+    fast_budget: Bucket,
+    /// The person's hello lists `hist2` and `p2p`: a Mumcord that may ask over the fast link.
+    fast_capable: bool,
 }
 
 struct Serve {
@@ -166,6 +177,8 @@ pub struct Core {
     pacing: Bucket,
     /// The requester side (spec 06).
     backfill: backfill::Backfill,
+    /// The holder side of the fast link (spec 07, FR-7.20 … FR-7.27).
+    fast: fast::Serving,
 }
 
 impl Core {
@@ -183,6 +196,7 @@ impl Core {
             outbox: Outbox::default(),
             pacing: Bucket::new(SEND_RATE, SEND_BURST, now),
             backfill: backfill::Backfill::default(),
+            fast: fast::Serving::default(),
         }
     }
 
@@ -197,8 +211,16 @@ impl Core {
         self.state.channels = state.channels.clone();
         self.state.users = state.users.clone();
         self.state.session = state.session;
-        self.peers
-            .retain(|session, _| state.users.contains_key(session));
+        let gone: Vec<u32> = self
+            .peers
+            .keys()
+            .filter(|session| !state.users.contains_key(session))
+            .copied()
+            .collect();
+        for session in gone {
+            self.peers.remove(&session);
+            self.fast.left(session);
+        }
         for user in state.users.values() {
             self.user_seen(user, now);
         }
@@ -232,6 +254,12 @@ impl Core {
                     self.on_packet(sender, &data.data, now);
                 }
             }
+            Event::PluginData(data) if data.data_id == HELLO_ID => {
+                if let Some(peer) = data.sender.and_then(|s| self.peers.get_mut(&s)) {
+                    peer.fast_capable = hello_lists(&data.data, HIST2_FEATURE)
+                        && hello_lists(&data.data, P2P_FEATURE);
+                }
+            }
             // Sessions are only valid per connection; the next login describes everyone again.
             Event::Disconnected(_) => {
                 self.state = ServerState::default();
@@ -242,6 +270,7 @@ impl Core {
                 self.queries.clear();
                 self.outbox = Outbox::default();
                 self.backfill = backfill::Backfill::default();
+                self.fast = fast::Serving::default();
             }
             _ => {}
         }
@@ -252,6 +281,8 @@ impl Core {
             inside: user.channel_id,
             live: HashMap::new(),
             budget: Bucket::new(PEER_RATE, PEER_BURST, now),
+            fast_budget: Bucket::new(fast::RATE, fast::BURST, now),
+            fast_capable: false,
         });
         peer.inside = user.channel_id;
         let channels: HashSet<u32> = std::iter::once(user.channel_id)
@@ -270,6 +301,7 @@ impl Core {
         });
         self.challenges
             .retain(|c| c.requester != session || c.channel == inside);
+        self.fast.moved(session, inside);
     }
 
     /// The server's answer to an own PermissionQuery in `channel`: whether the bot may enter.
@@ -287,6 +319,7 @@ impl Core {
         self.serves.retain(|s| s.requester != session);
         self.challenges.retain(|c| c.requester != session);
         self.outbox.forget(session);
+        self.fast.left(session);
         self.holder_left(session, now);
     }
 
@@ -317,7 +350,8 @@ impl Core {
         Ok(())
     }
 
-    /// Applies the retention (FR-4.7, FR-7.1) and then the size cap (FR-7.5).
+    /// Applies the retention (FR-4.7, FR-7.1) and the size cap (FR-7.5), then removes unused
+    /// pictures and returns free space (FR-7.6, FR-7.33).
     pub fn prune(&mut self, now: i64) {
         let before = self.config.retention_ms().map(|keep| now - keep);
         match self.store.prune(before, self.config.max_messages()) {
@@ -325,17 +359,21 @@ impl Core {
             Ok(deleted) => tracing::info!(deleted, "history: retention removed old messages"),
             Err(error) => tracing::warn!(%error, "history: applying the retention failed"),
         }
-        let Some(cap) = self.config.max_database_bytes() else {
-            return;
-        };
-        match self.store.shrink_below(cap) {
+        if let Some(cap) = self.config.max_database_bytes() {
+            match self.store.shrink_below(cap) {
+                Ok(0) => {}
+                Ok(deleted) => tracing::warn!(
+                    deleted,
+                    max_database_mb = self.config.max_database_mb,
+                    "history: the database was over max_database_mb, removed its oldest messages"
+                ),
+                Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
+            }
+        }
+        match self.store.collect_garbage() {
             Ok(0) => {}
-            Ok(deleted) => tracing::warn!(
-                deleted,
-                max_database_mb = self.config.max_database_mb,
-                "history: the database was over max_database_mb, removed its oldest messages"
-            ),
-            Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
+            Ok(pictures) => tracing::info!(pictures, "history: removed unused pictures"),
+            Err(error) => tracing::warn!(%error, "history: removing unused pictures failed"),
         }
     }
 
@@ -360,6 +398,7 @@ impl Core {
                 &Packet::Deny { req: challenge.req },
             );
         }
+        self.fast.expire(now);
         self.backfill_tick(now);
     }
 
@@ -796,6 +835,18 @@ pub fn unresolved<'a>(config: &'a HistoryConfig, state: &ServerState) -> Vec<&'a
         .collect()
 }
 
+/// Whether a body is small enough to record (FR-4.6, FR-7.30): with `record_images` its text
+/// without the pictures it can store as references is at most [`MAX_BODY`] and the whole
+/// message at most [`MAX_MESSAGE`]; without, the whole body is at most [`MAX_BODY`].
+fn recordable(config: &HistoryConfig, body: &str) -> bool {
+    if body.len() <= MAX_BODY {
+        return true;
+    }
+    config.record_images
+        && body.len() <= MAX_MESSAGE
+        && images::to_references(body).0.len() <= MAX_BODY
+}
+
 /// The records a text message makes (FR-4.5, FR-4.6): one per recorded channel it reaches
 /// that the bot receives live. Private messages and server messages make none.
 pub fn records_for(
@@ -814,7 +865,7 @@ pub fn records_for(
     let Some(sender) = state.users.get(&actor) else {
         return Vec::new();
     };
-    if message.message.len() > MAX_BODY {
+    if !recordable(config, &message.message) {
         return Vec::new();
     }
     let live: HashSet<u32> = std::iter::once(own.channel_id)

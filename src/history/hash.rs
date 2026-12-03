@@ -10,14 +10,20 @@
 //! The body is reduced to its text (tags removed, common entities decoded, whitespace
 //! collapsed), so different sanitizer versions on both sides still agree.
 
-use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 
+use super::images;
 use super::wire::{HASH_LEN, Hash};
 
 /// Prefix that versions the hash input.
 const DOMAIN: &[u8] = b"mumcord-history-v1";
 /// Prefix of [`text_key`], kept apart from the content hashes.
 const TEXT_DOMAIN: &[u8] = b"mumcord-history-text-v1";
+
+/// Prefix of [`ref_key`], kept apart from the v1 hashes.
+const REF_DOMAIN: &[u8] = b"mumcord-history-ref-v2";
+/// Bytes of a [`ref_key`].
+pub const REF_KEY_LEN: usize = 16;
 
 /// What identifies a message for deduplication.
 pub struct Content<'a> {
@@ -56,6 +62,30 @@ pub fn text_key(content: &Content<'_>) -> Hash {
         sender(content).as_bytes(),
         normalize(content.body).as_bytes(),
     ])
+}
+
+/// The message reference key of history sync v2 (spec 07, FR-7.22; Mumcord FR-16.24): what a
+/// reference points at a message with, together with its send time. It covers the channel, the
+/// sender and the normalized body with pictures in reference form. The time is left out on
+/// purpose: every holder stamps a message with its own clock.
+pub fn ref_key(content: &Content<'_>) -> [u8; REF_KEY_LEN] {
+    let (canonical, _) = images::to_references(content.body);
+    let body = normalize(&canonical);
+    let mut sha = Context::new(&SHA256);
+    for part in [
+        REF_DOMAIN,
+        content.channel.as_bytes(),
+        sender(content).as_bytes(),
+        body.as_bytes(),
+    ] {
+        sha.update(part);
+        // The zero byte ends each part, so two different splits never hash the same.
+        sha.update(&[0]);
+    }
+    let digest = sha.finish();
+    let mut key = [0; REF_KEY_LEN];
+    key.copy_from_slice(&digest.as_ref()[..REF_KEY_LEN]);
+    key
 }
 
 fn sender(content: &Content<'_>) -> String {
@@ -241,5 +271,20 @@ mod tests {
             normalize("  multi\n line\ttext &lt;tag&gt; &quot;q&quot; &#39;s&#39; a&nbsp;b "),
             "multi line text <tag> \"q\" 's' a b"
         );
+    }
+
+    #[test]
+    fn ref_key_is_the_same_for_an_inline_picture_and_its_reference() {
+        let png = crate::history::images::tests::TEST_PNG;
+        let inline = format!("<p>a <img src=\"data:image/png;base64,{png}\"></p>");
+        let (referenced, images) = crate::history::images::to_references(&inline);
+        assert_eq!(images.len(), 1);
+        assert_ne!(referenced, inline);
+        assert_eq!(
+            ref_key(&content(1_000, &inline)),
+            ref_key(&content(2_000, &referenced))
+        );
+        // The time is not part of the key, the text is.
+        assert_ne!(ref_key(&content(1_000, "a")), ref_key(&content(1_000, "b")));
     }
 }

@@ -12,8 +12,11 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::hello;
-use crate::history::{self, store::Store};
+use crate::history::config::Link;
+use crate::history::core::HIST2_FEATURE;
+use crate::history::{self, FastSetup, store::Store};
 use crate::music::{self, Player};
+use crate::peer::wire::P2P_FEATURE;
 use crate::peer::{self, HttpRelay};
 use crate::plugins;
 use crate::voice_settings::VoiceSettings;
@@ -119,6 +122,35 @@ pub async fn run_until(
         }
         _ => None,
     };
+    // The history module's fast link (spec 07, FR-7.10): through a relay, with the bot's own
+    // certificate, so the link is pinned to the identity the server reports for the bot.
+    let fast_identity = match &history {
+        Some((history, _)) if history.link != Link::Off => {
+            let identity = config.bot_config().identity()?;
+            if identity.is_none() {
+                tracing::warn!("history: the SuperUser login has no certificate, fast link off");
+            }
+            identity
+        }
+        _ => None,
+    };
+    let (local_history, local_relay) = match (&fast_identity, &relay) {
+        (Some(_), Some(_)) => {
+            let (peer_side, history_side) = history::local_relay();
+            (Some(peer_side), Some(history_side))
+        }
+        _ => (None, None),
+    };
+    let features: &[&str] = if fast_identity.is_some() {
+        &[HIST2_FEATURE, P2P_FEATURE]
+    } else {
+        &[]
+    };
+    let hello = hello::encode(enabled, features);
+    let fast = fast_identity.map(|identity| FastSetup {
+        identity,
+        local: local_relay,
+    });
 
     let announcement = match (&config.plugins, enabled.contains(&Module::Plugins)) {
         (Some(plugins_config), true) => {
@@ -156,7 +188,9 @@ pub async fn run_until(
     };
     let peer = async {
         match relay {
-            Some((relay, rules)) => peer::run(relay, Arc::clone(&api), rules, events).await,
+            Some((relay, rules)) => {
+                peer::run(relay, Arc::clone(&api), rules, events, local_history).await
+            }
             None => pending().await,
         }
     };
@@ -179,7 +213,7 @@ pub async fn run_until(
         match history {
             Some((history, store)) => {
                 let api = Arc::clone(&api);
-                history::run(history, tokens, store, api, history_events, shutdown).await
+                history::run(history, tokens, store, api, history_events, fast, shutdown).await
             }
             // No other module has anything to store before the exit.
             None => {
@@ -200,7 +234,7 @@ pub async fn run_until(
         result = music => result,
         result = history => result,
         result = plugins => result,
-        result = hello::run(Arc::clone(&api), hello::encode(enabled), hello_events) => result,
+        result = hello::run(Arc::clone(&api), hello, hello_events) => result,
         result = webhook::supervise(Arc::clone(&api)) => result,
     }
 }

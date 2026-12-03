@@ -9,7 +9,7 @@ use mumble_client_protocol::{
     UserChange,
 };
 
-use super::config::HistoryConfig;
+use super::config::{HistoryConfig, Link};
 use super::core::{Core, MAX_AGE_MS, MAX_BODY, recorded_channels, records_for};
 use super::hash::{Content, content_hash};
 use super::notice;
@@ -46,6 +46,9 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
         max_database_mb: 0,
         database: None,
         backfill: true,
+        link: Link::Relay,
+        max_requesters: 8,
+        record_images: true,
     }
 }
 
@@ -159,6 +162,50 @@ fn channel_messages_are_recorded_private_ones_never() {
     assert!(records_for(&cfg, &server, &state, 1).is_empty());
     let big = "x".repeat(MAX_BODY + 1);
     assert!(records_for(&cfg, &text(ALICE, to_channels(&[LOBBY]), &big), &state, 1).is_empty());
+}
+
+/// A PNG of about `bytes` bytes: noise does not compress.
+pub(super) fn noise_png(bytes: usize) -> Vec<u8> {
+    let side = u32::try_from(((bytes / 3) as f64).sqrt() as usize).expect("side");
+    let mut seed = 0x2545_f491_u32;
+    let picture = image::RgbImage::from_fn(side, side, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let [r, g, b, _] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("png");
+    out.into_inner()
+}
+
+#[test]
+fn messages_with_pictures_are_recorded_when_record_images_is_on() {
+    use base64::Engine;
+    let mut state = state();
+    state.users.insert(BOT, user(BOT, "History", LOBBY, &[]));
+    let png = noise_png(100_000);
+    assert!(png.len() > 90_000, "{}", png.len());
+    let body = format!(
+        "<p>screenshot</p><img src=\"data:image/png;base64,{}\">",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+    let message = text(ALICE, to_channels(&[LOBBY]), &body);
+    let mut cfg = config(&["Lobby"], &[]);
+    let records = records_for(&cfg, &message, &state, 1);
+    assert_eq!(records.len(), 1);
+    let store = Store::in_memory().expect("store");
+    store.insert(&records[0]).expect("insert");
+    let read = store.messages_between("Lobby", 0, 10, 10).expect("rows");
+    assert_eq!(read[0].body, body, "the v1 path gets the body as received");
+    // Too much text besides the picture, or pictures off: not recorded.
+    let wordy = format!("{}{body}", "x".repeat(MAX_BODY));
+    assert!(records_for(&cfg, &text(ALICE, to_channels(&[LOBBY]), &wordy), &state, 1).is_empty());
+    cfg.record_images = false;
+    assert!(records_for(&cfg, &message, &state, 1).is_empty());
 }
 
 #[test]
@@ -593,6 +640,7 @@ fn the_notice_states_the_real_limits() {
         cfg.max_messages_per_channel = max;
         cfg.read_back_days = read_back;
         cfg.backfill = false;
+        cfg.record_images = false;
         notice(&cfg, &["Lobby"])
     };
     let framed = |limits: &str| {
@@ -602,7 +650,7 @@ fn the_notice_states_the_real_limits() {
              and voice are never recorded."
         )
     };
-    // The text of a bot whose config was not touched stays word for word.
+    // Without pictures, the text of the limits before spec 07 stays word for word.
     assert_eq!(
         text(7, 5000, 0),
         framed("Messages are kept for 7 days (at most 5000 per channel).")
@@ -628,6 +676,17 @@ fn the_notice_states_the_real_limits() {
         framed(
             "Messages are kept for 30 days (at most 5000 per channel). People who join can \
              read the last 1 day."
+        )
+    );
+    // Pictures are stored by default and the notice says so, after the limits (FR-7.70).
+    let mut pictures = config(&["Lobby"], &[]);
+    pictures.backfill = false;
+    pictures.read_back_days = 14;
+    assert_eq!(
+        notice(&pictures, &["Lobby"]),
+        framed(
+            "Messages are kept for 7 days (at most 5000 per channel). Pictures posted in the \
+             chat are stored with the messages. People who join can read the last 14 days."
         )
     );
     let mut with_backfill = config(&["Lobby"], &[]);
@@ -929,5 +988,6 @@ fn open_channels_need_no_proof_even_with_tokens() {
 }
 
 mod backfill;
+mod fast;
 mod retention;
 mod shutdown;

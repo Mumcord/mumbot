@@ -46,6 +46,19 @@ All notable changes to Mumbot are listed here. The format follows
   within 5 seconds instead of being killed. The history module first stores until when it
   received its channels (so the next start asks for exactly the time it was away) and writes
   everything into the database file.
+- History module: Mumcord 0.11 and newer can load the history fast, through a mumpeer relay on
+  the server (history sync v2): pages of 500 messages, up to 8 MB per answer, instead of about
+  3 KB per second over plugin data. The bot announces `hist2` and `p2p` in its hello, answers a
+  Mumcord client's connection offer and connects to the relay itself, so it needs no open port;
+  the connection is end-to-end encrypted and pinned to the certificates the server reports.
+  Every request gets exactly what plugin data would give that person, locked channels included.
+  New keys `link` (`"relay"` by default, `"off"` for plugin data only) and `max_requesters`
+  (default 8). With `mumbot run` and the peer module in the same bot, the peer module hands the
+  relay and the tokens to the history module. Needs a relay that allows the use `history`.
+- History module: messages with inline pictures (screenshots) are recorded now; each picture is
+  stored once in the database and sent over the fast link only to people who were sent the
+  message. New key `record_images` (default `true`). Over plugin data nothing changes: messages
+  with more than 8 KB, pictures included, still travel only over the fast link.
 
 ### Changed
 
@@ -57,8 +70,14 @@ All notable changes to Mumbot are listed here. The format follows
   this update without any config change, and their comment says so. Set `backfill = false` to
   opt out. A bot asks for the first time after its first restart on the new version, because
   only then does it know how long it was away.
-- History module: the database is upgraded to schema version 2 at the first start (all messages
-  are kept).
+- History module: the database is upgraded to schema version 3 at the first start (all messages
+  are kept; schema version 2 came with the backfill). Stored pictures are converted to one copy
+  each and the file is compacted once, which can take a moment on a large database; copy the file
+  before the first start.
+- **Upgrade note (history, fast link and pictures):** without a config change the bot now stores
+  pictures posted in its channels (`record_images = false` turns it off) and accepts relay
+  connections when a relay on the server offers history (`link = "off"` turns it off). The
+  comment notice says that pictures are stored.
 
 ## [0.6.1] - 2026-12-01
 

@@ -60,8 +60,9 @@ official Mumble clients ignore. Each message is compact JSON of at most 1000 byt
    [How Mumcord clients see the bot](modules.md#how-mumcord-clients-see-the-bot)).
 
    `u` lists what the relay allows (`img` full-size images, `file` files, `scr` screen sharing,
-   `plg` plugin data, `cam` cameras; it comes from `uses` in the relay's status, and a relay without `uses` leaves
-   `u` out, which means all) and `bc` is the relay's maximum viewers per broadcast
+   `plg` plugin data, `cam` cameras, `hist` the history bot's fast link; it comes from `uses` in
+   the relay's status (`history` there), and a relay without `uses` leaves `u` out, which means
+   all but plugin data and history) and `bc` is the relay's maximum viewers per broadcast
    (`broadcast.max_viewers`; left out when the relay offers no broadcasts). `pk` is the most
    kilobits per second one participant may send as plugin data (`plugin_data.max_kbps_per_sender`);
    it is left out when the relay reports no such limit or does not allow plugin data. `reg: true`
@@ -227,6 +228,12 @@ official Mumble clients ignore. Each message is compact JSON of at most 1000 byt
 The relay carries traffic between the two users of a pair, so the bot only hands out tokens to
 people the server knows. Both users of a pair must be allowed.
 
+A history bot is one end of many pairs (use `hist`, [history.md](history.md#fast-link-through-the-relay)).
+Such a pair counts against the person who asked, not against the bot, and the history bot must be
+allowed like any user (registered, or in `allowed_groups`). When the history module runs in the
+same bot (`mumbot run` with `peer` and `history`), the peer bot creates pairs with itself for the
+use `hist` only, and hands the token to its history module directly.
+
 - **Default: registered users (`registered_only = true`).** Unregistered guests never get a
   token, also not as the peer of someone else's request; they get `not-registered`.
   Certificates are free to create, a registration is not: an admin decides who is registered.
@@ -276,7 +283,7 @@ times out after 5 seconds.
 | Call | Answer | When |
 | --- | --- | --- |
 | `GET /v1/status` | `200 {"boot_id","host","udp","tcp","fp",…}` (optionally `"ver"`, the relay's version) | Every 30 seconds; the first check right at start. A new `boot_id` means the relay restarted. |
-| `POST /v1/pairs` with `{"a":"<cert hash>","b":"<cert hash>","use":"images|files|screen_share|plugin_data"}` | `201 {"tok","expires_in"}`, `403` use off, `503` relay full, `429` rate limited | For every accepted token request. |
+| `POST /v1/pairs` with `{"a":"<cert hash>","b":"<cert hash>","use":"images|files|screen_share|plugin_data|history"}` | `201 {"tok","expires_in"}`, `403` use off, `503` relay full, `429` rate limited | For every accepted token request. |
 | `DELETE /v1/peers/{cert hash}` | `204` | When the last remembered session with that certificate leaves or changes certificate, or loses access. |
 | `POST /v1/broadcasts` with `{"publisher":"<cert hash>","max_viewers":n}`, plus `"use":"plugin_data"` for plugin data | `201 {"id","tok","expires_in"}`, `403` that use off, `503` no room for another broadcast | For every accepted `bcast-req`. |
 | `POST /v1/broadcasts/{id}/viewers` with `{"viewer":"<cert hash>"}` | `201 {"tok","expires_in"}`, `409` broadcast full, `404` broadcast ended | For every accepted `bcast-admit`. |

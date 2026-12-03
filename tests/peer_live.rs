@@ -702,6 +702,9 @@ async fn the_history_module_does_not_keep_the_announcement_from_clients() {
         max_database_mb: 0,
         database: Some(dir.path().join("history.sqlite3")),
         backfill: true,
+        link: mumbot::history::config::Link::Relay,
+        max_requesters: 8,
+        record_images: true,
     });
     register_announcer(dir.path(), &bot_name, &alice).await;
     let running = tokio::spawn(modules::run(Arc::new(config), VoiceSettings::default()));

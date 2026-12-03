@@ -142,6 +142,17 @@ pub trait Link {
     ) -> impl Future<Output = Result<groups::Members, groups::QueryError>> + Send;
 }
 
+/// The history module running in the same process (spec 07, FR-7.15). Plugin data never comes
+/// back to the sender's own session, so the bot hands its relay announcement and the tokens of
+/// pairs with itself to the history module directly, as the encoded plugin data a separate
+/// history bot would receive.
+pub struct LocalHistory {
+    /// The current relay announcement.
+    pub announcements: tokio::sync::watch::Sender<Option<Vec<u8>>>,
+    /// `token` messages that name the bot's own session.
+    pub tokens: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
 /// Who may get tokens and how many, from `[peer]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
@@ -280,9 +291,17 @@ pub struct Peer<R, L> {
     groups: groups::Members,
     /// When the groups were last read, because the server never reports a membership change.
     read_at: Option<Instant>,
+    /// The history module in this process, if it runs.
+    local: Option<LocalHistory>,
 }
 
 impl<R: RelayApi, L: Link> Peer<R, L> {
+    /// Hands announcements and the bot's own tokens to the history module in this process.
+    pub fn with_local_history(mut self, local: Option<LocalHistory>) -> Self {
+        self.local = local;
+        self
+    }
+
     pub fn new(relay: R, link: L, rules: Rules) -> Self {
         Self {
             relay,
@@ -304,6 +323,7 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
             camera_admit_limiter: BurstLimiter::new(CAMERA_ADMIT_BURST, CAMERA_ADMITS_PER_MINUTE),
             groups: groups::Members::new(),
             read_at: None,
+            local: None,
         }
     }
 
@@ -503,6 +523,9 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
 
     async fn announce_change(&mut self) {
         self.seq += 1;
+        if let Some(local) = &self.local {
+            local.announcements.send_replace(self.announcement_data());
+        }
         let receivers = self.clients();
         if !receivers.is_empty() {
             self.announce(&receivers).await;
@@ -529,17 +552,19 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
         }))
     }
 
-    async fn announce(&self, receivers: &[u32]) {
-        let Some(relay) = self.announcement() else {
-            return;
-        };
-        let Some(mut data) = encode(&relay) else {
-            return;
-        };
+    /// The announcement as plugin data, with the relay's version.
+    fn announcement_data(&self) -> Option<Vec<u8>> {
+        let mut data = encode(&self.announcement()?)?;
         if let Some(version) = self.status.as_ref().and_then(|s| s.ver.as_deref()) {
             data = wire::with_relay_version(data, version);
         }
-        self.send_data(receivers, data).await;
+        Some(data)
+    }
+
+    async fn announce(&self, receivers: &[u32]) {
+        if let Some(data) = self.announcement_data() {
+            self.send_data(receivers, data).await;
+        }
     }
 
     async fn on_hello(&mut self, sender: u32, screen: bool, plugins: bool, camera: bool) {
@@ -891,6 +916,17 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
                     token,
                     ttl,
                 };
+                if let Some(local) = &self.local
+                    && self
+                        .link
+                        .users()
+                        .await
+                        .is_some_and(|u| u.own == request.peer)
+                    && let Some(data) = encode(&token)
+                    && local.tokens.try_send(data).is_err()
+                {
+                    tracing::warn!("peer: a token for the history module was not handed over");
+                }
                 self.send(&[sender, request.peer], &token).await;
             }
             Err(reason) => {
@@ -934,12 +970,17 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
         if let Some(refusal) = self.refusal(&users, sender) {
             return Err(refusal.token());
         }
-        if request.peer == sender || request.peer == users.own {
+        // The history module in this process is the one end the bot may be itself (FR-7.15); it
+        // sends no hello to its own session. It must be eligible like anyone (FR-7.16).
+        let own_history = self.local.is_some()
+            && request.peer == users.own
+            && request.relay_use == RelayUse::History;
+        if request.peer == sender || (request.peer == users.own && !own_history) {
             return Err(TokenError::Denied);
         }
         let peer_cert = match users.certs.get(&request.peer) {
             None => return Err(TokenError::PeerGone),
-            Some(_) if !self.clients.contains_key(&request.peer) => {
+            Some(_) if !own_history && !self.clients.contains_key(&request.peer) => {
                 return Err(TokenError::PeerNotMumcord);
             }
             Some(None) => return Err(TokenError::Denied),
@@ -1044,13 +1085,13 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
 
 /// A token's validity in seconds as it fits the wire.
 /// The kind a viewer needs to hand a token to the right one of a sharer's broadcasts. Only
-/// broadcast uses can be created, so images and files have none.
+/// broadcast uses can be created, so images, files and history have none.
 fn broadcast_kind(kind: RelayUse) -> Option<BroadcastKind> {
     match kind {
         RelayUse::ScreenShare => Some(BroadcastKind::ScreenShare),
         RelayUse::PluginData => Some(BroadcastKind::PluginData),
         RelayUse::Camera => Some(BroadcastKind::Camera),
-        RelayUse::Images | RelayUse::Files => None,
+        RelayUse::Images | RelayUse::Files | RelayUse::History => None,
     }
 }
 
@@ -1109,12 +1150,14 @@ async fn check_registered<L: Link>(link: &L) -> Result<()> {
     }
 }
 
-/// Runs the module until the bot's event stream ends.
+/// Runs the module until the bot's event stream ends. `local` is the history module in the same
+/// process, if it runs.
 pub async fn run<R: RelayApi, L: Link>(
     relay: R,
     link: L,
     rules: Rules,
     mut events: events::Receiver<Event>,
+    local: Option<LocalHistory>,
 ) -> Result<()> {
     check_registered(&link).await?;
     if !rules.registered_only {
@@ -1123,7 +1166,7 @@ pub async fn run<R: RelayApi, L: Link>(
              fresh certificates and use the relay as a bandwidth tunnel between their own hosts"
         );
     }
-    let mut peer = Peer::new(relay, link, rules);
+    let mut peer = Peer::new(relay, link, rules).with_local_history(local);
     // Without the Write permission on the group channel the bot cannot know its members, so it
     // refuses to run instead of handing tokens to everyone (issue #31).
     peer.check_access().await?;

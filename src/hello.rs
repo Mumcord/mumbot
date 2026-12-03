@@ -39,7 +39,7 @@ pub const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 struct Wire<'a> {
     app: &'a str,
     v: u32,
-    features: [&'a str; 0],
+    features: &'a [&'a str],
     bot: BotInfo<'a>,
 }
 
@@ -58,13 +58,15 @@ pub fn client_release() -> String {
     format!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The hello of a bot running `modules`: sorted, without duplicates, as compact JSON.
-pub fn encode(modules: &[Module]) -> Vec<u8> {
+/// The hello of a bot running `modules` with the Mumcord `features` it serves (the history
+/// module's fast link: `hist2` and `p2p`, spec 07 FR-7.11): modules sorted, without duplicates,
+/// as compact JSON.
+pub fn encode(modules: &[Module], features: &[&str]) -> Vec<u8> {
     let modules: BTreeSet<Module> = modules.iter().copied().collect();
     let wire = Wire {
         app: "mumcord",
         v: 1,
-        features: [],
+        features,
         bot: BotInfo {
             name: BOT_NAME,
             product: PRODUCT,
@@ -260,7 +262,7 @@ mod tests {
     }
 
     fn decode(modules: &[Module]) -> serde_json::Value {
-        serde_json::from_slice(&encode(modules)).expect("json")
+        serde_json::from_slice(&encode(modules, &[])).expect("json")
     }
 
     #[test]
@@ -280,6 +282,17 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_history_bot_with_the_fast_link_lists_hist2_and_p2p() {
+        let hello: serde_json::Value =
+            serde_json::from_slice(&encode(&[Module::History], &["hist2", "p2p"])).expect("json");
+        assert_eq!(hello["features"], serde_json::json!(["hist2", "p2p"]));
+        assert!(crate::peer::wire::hello_lists(
+            &encode(&[Module::History], &["hist2", "p2p"]),
+            "hist2"
+        ));
     }
 
     #[test]
@@ -313,7 +326,7 @@ mod tests {
 
     #[test]
     fn the_hello_fits_the_limits_of_the_client() {
-        let message = encode(&ALL);
+        let message = encode(&ALL, &["hist2", "p2p"]);
         assert!(message.len() <= PLUGIN_DATA_MAX);
         assert!(!message.iter().any(u8::is_ascii_whitespace), "compact JSON");
         assert!(is_hello(&message), "a valid Mumcord hello");

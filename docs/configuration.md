@@ -141,6 +141,9 @@ and who gets it: [history.md](history.md).
 | `max_database_mb` | number | `0` | | Size cap of the database in MiB: `0` = no cap, otherwise at least 16. Over the cap the oldest messages of all channels are deleted until the size is below 90 % of it ([history.md](history.md#disk-usage)). |
 | `database` | path | `history.sqlite3` in the data directory | | SQLite file with the recorded messages; created readable only by the bot's user. Use one per server. |
 | `backfill` | `true` or `false` | `true` | | After downtime the bot asks Mumcord users who share their history for the messages it missed in the recorded channels, and stores them with a note of who supplied them ([history.md](history.md#filling-gaps-after-downtime)). `false`: the bot never asks and ignores every answer. |
+| `record_images` | `true` or `false` | `true` | | Messages with inline pictures are recorded; each picture is stored once (by its SHA-256) next to the messages. A picture may have up to 512 KiB and the text besides the pictures up to 8 KiB. `false`: only messages of at most 8 KiB in all are recorded, as before. |
+| `link` | `"relay"` or `"off"` | `"relay"` | | The fast link for Mumcord 0.11 and newer (history sync v2): `"relay"` accepts connections through a mumpeer relay on the server that allows history; it opens no port. `"off"`: plugin data (v1) only. `"direct"` and `"both"` are not available yet. See [history.md](history.md#fast-link-through-the-relay). |
+| `max_requesters` | number | `8` | | How many people the bot serves over the fast link at the same time, 1 to 64. |
 
 ## `[plugins]`: the plugins bot
 
