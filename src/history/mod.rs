@@ -413,6 +413,11 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
         }
         (true, None) => "Messages are kept without a time limit.".to_owned(),
     };
+    let pictures = if config.record_images {
+        " Pictures posted in the chat are stored with the messages."
+    } else {
+        ""
+    };
     let read = if config.read_back_days == 0 {
         String::new()
     } else {
@@ -429,7 +434,7 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
     };
     format!(
         "<b>History bot</b><br>This bot records the chat of {which}, so Mumcord users can load \
-         messages from before they joined (history sync). {kept}{read} Private messages and \
+         messages from before they joined (history sync). {kept}{pictures}{read} Private messages and \
          voice are never recorded.{backfill}"
     )
 }

@@ -1208,8 +1208,9 @@ async fn the_read_back_limit_ends_what_people_can_load() {
             &bot_name,
             &UserCheck {
                 comment_contains: Some(
-                    "Messages are kept without a time limit. People who join can read the last \
-                     14 days. Private messages and voice are never recorded."
+                    "Messages are kept without a time limit. Pictures posted in the chat are \
+                     stored with the messages. People who join can read the last 14 days. \
+                     Private messages and voice are never recorded."
                         .to_owned(),
                 ),
                 ..UserCheck::default()

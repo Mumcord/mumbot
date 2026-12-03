@@ -640,6 +640,7 @@ fn the_notice_states_the_real_limits() {
         cfg.max_messages_per_channel = max;
         cfg.read_back_days = read_back;
         cfg.backfill = false;
+        cfg.record_images = false;
         notice(&cfg, &["Lobby"])
     };
     let framed = |limits: &str| {
@@ -649,7 +650,7 @@ fn the_notice_states_the_real_limits() {
              and voice are never recorded."
         )
     };
-    // The text of a bot whose config was not touched stays word for word.
+    // Without pictures, the text of the limits before spec 07 stays word for word.
     assert_eq!(
         text(7, 5000, 0),
         framed("Messages are kept for 7 days (at most 5000 per channel).")
@@ -675,6 +676,17 @@ fn the_notice_states_the_real_limits() {
         framed(
             "Messages are kept for 30 days (at most 5000 per channel). People who join can \
              read the last 1 day."
+        )
+    );
+    // Pictures are stored by default and the notice says so, after the limits (FR-7.70).
+    let mut pictures = config(&["Lobby"], &[]);
+    pictures.backfill = false;
+    pictures.read_back_days = 14;
+    assert_eq!(
+        notice(&pictures, &["Lobby"]),
+        framed(
+            "Messages are kept for 7 days (at most 5000 per channel). Pictures posted in the \
+             chat are stored with the messages. People who join can read the last 14 days."
         )
     );
     let mut with_backfill = config(&["Lobby"], &[]);
