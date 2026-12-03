@@ -1,6 +1,8 @@
 //! The `[history]` section of the bot's config file (spec 04, FR-4.2; spec 06, FR-6.1; spec 07,
-//! FR-7.1 to FR-7.5, FR-7.10, FR-7.30, FR-7.42).
+//! FR-7.1 to FR-7.5, FR-7.10, FR-7.14, FR-7.30, FR-7.42).
 
+use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -22,6 +24,8 @@ const DEFAULT_MAX_REQUESTERS: u8 = 8;
 const DEFAULT_UNCONFIRMED_DELETION_DAYS: u32 = 30;
 const MAX_UNCONFIRMED_DELETION_DAYS: u32 = 365;
 const MAX_MAX_REQUESTERS: u8 = 64;
+/// Addresses one answer can carry (`mumcord_p2p::MAX_CANDIDATES`).
+const MAX_DIRECT_ADDRESSES: usize = mumcord_p2p::MAX_CANDIDATES;
 /// The `channels` entry that stands for every channel.
 pub const ALL_CHANNELS: &str = "*";
 
@@ -69,6 +73,95 @@ pub struct HistoryConfig {
     /// before its text is erased without the author's confirmation (Mumcord MB-21.8).
     #[serde(default = "default_unconfirmed_deletion_days")]
     pub unconfirmed_deletion_days: u32,
+    /// `[history.direct]`: where people reach the bot directly; required with `link = "direct"`
+    /// or `"both"`, ignored otherwise.
+    #[serde(default)]
+    pub direct: Option<DirectConfig>,
+}
+
+/// `[history.direct]`: the operator's public addresses and the UDP ports the bot answers direct
+/// connections on (FR-7.14). The bot announces exactly these and never gathers its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectConfig {
+    /// Addresses people reach the bot at, each announced with the bound port.
+    pub addresses: Vec<IpAddr>,
+    /// UDP port or range (`40000` or `"40000-40007"`) one attempt binds a free port of.
+    pub ports: PortRange,
+}
+
+/// A UDP port range, both ends included, never port 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawPorts")]
+pub struct PortRange {
+    first: u16,
+    last: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPorts {
+    One(u16),
+    Text(String),
+}
+
+impl TryFrom<RawPorts> for PortRange {
+    type Error = String;
+
+    fn try_from(raw: RawPorts) -> Result<Self, String> {
+        let bad = || {
+            "[history.direct] ports must be a UDP port (1 to 65535) or a range like \
+             \"40000-40007\" whose first port is not above its last"
+                .to_owned()
+        };
+        let (first, last) = match raw {
+            RawPorts::One(port) => (port, port),
+            RawPorts::Text(text) => {
+                let port = |part: &str| part.trim().parse::<u16>().map_err(|_| bad());
+                match text.split_once('-') {
+                    Some((first, last)) => (port(first)?, port(last)?),
+                    None => {
+                        let only = port(&text)?;
+                        (only, only)
+                    }
+                }
+            }
+        };
+        if first == 0 || first > last {
+            return Err(bad());
+        }
+        Ok(Self { first, last })
+    }
+}
+
+impl PortRange {
+    pub fn range(self) -> RangeInclusive<u16> {
+        self.first..=self.last
+    }
+}
+
+impl DirectConfig {
+    fn validate(&self) -> Result<()> {
+        if self.addresses.is_empty() {
+            bail!(
+                "[history.direct] addresses is empty: name the public addresses people reach the \
+                 bot at"
+            );
+        }
+        if self.addresses.len() > MAX_DIRECT_ADDRESSES {
+            bail!("[history.direct] addresses can name at most {MAX_DIRECT_ADDRESSES} addresses");
+        }
+        if let Some(bad) = self
+            .addresses
+            .iter()
+            .find(|a| a.is_unspecified() || a.is_multicast())
+        {
+            bail!(
+                "[history.direct] address {bad} cannot be reached: name the bot's public address"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The fast links the bot accepts (FR-7.10). The bot never starts a connection itself.
@@ -80,10 +173,20 @@ pub enum Link {
     /// Through a relay on the server that allows history; needs no open port.
     #[default]
     Relay,
-    /// Straight to the bot's own UDP ports. Not available yet (spec 07, step B4).
+    /// Straight to the bot's own UDP ports (`[history.direct]`).
     Direct,
-    /// Relay and direct. Not available yet (spec 07, step B4).
+    /// Relay and direct.
     Both,
+}
+
+impl Link {
+    pub fn relay(self) -> bool {
+        matches!(self, Self::Relay | Self::Both)
+    }
+
+    pub fn direct(self) -> bool {
+        matches!(self, Self::Direct | Self::Both)
+    }
 }
 
 fn default_max_requesters() -> u8 {
@@ -152,13 +255,22 @@ impl HistoryConfig {
         if !(1..=MAX_MAX_REQUESTERS).contains(&self.max_requesters) {
             bail!("[history] max_requesters must be 1 to {MAX_MAX_REQUESTERS}");
         }
-        if matches!(self.link, Link::Direct | Link::Both) {
-            bail!(
-                "[history] link = \"direct\" and \"both\" are not available yet; use \"relay\" \
-                 (works without an open port) or \"off\""
-            );
+        match &self.direct {
+            Some(direct) => direct.validate()?,
+            // The operator's explicit addresses and ports replace the consent a Mumcord user
+            // gives for direct connections (MB-5).
+            None if self.link.direct() => bail!(
+                "[history] link = \"direct\" or \"both\" needs a [history.direct] section with \
+                 the bot's public addresses and UDP ports"
+            ),
+            None => {}
         }
         Ok(())
+    }
+
+    /// The direct endpoint, when direct connections are on.
+    pub fn direct_endpoint(&self) -> Option<&DirectConfig> {
+        self.direct.as_ref().filter(|_| self.link.direct())
     }
 
     /// How long a message is kept, in milliseconds; `None` without a time limit.
@@ -325,7 +437,7 @@ mod tests {
             "max_requesters = 0",
             "max_requesters = 65",
             "link = \"sometimes\"",
-            // Direct connections need an addition to mumcord-p2p first (spec 07, step B4).
+            // Direct connections need the operator's addresses and ports.
             "link = \"direct\"",
             "link = \"both\"",
         ] {
@@ -334,5 +446,108 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn direct(link: &str, section: &str) -> Result<HistoryConfig> {
+        parse(&format!(
+            "channels = [\"Lobby\"]\nlink = \"{link}\"\n[direct]\n{section}"
+        ))
+    }
+
+    #[test]
+    fn direct_mode_takes_the_operators_addresses_and_ports() {
+        let config = direct(
+            "direct",
+            "addresses = [\"203.0.113.5\", \"2001:db8::5\"]\nports = \"40000-40007\"",
+        )
+        .expect("direct");
+        let endpoint = config.direct_endpoint().expect("direct is on");
+        assert_eq!(
+            endpoint.addresses,
+            [
+                "203.0.113.5".parse::<IpAddr>().expect("v4"),
+                "2001:db8::5".parse().expect("v6")
+            ]
+        );
+        assert_eq!(endpoint.ports.range(), 40000..=40007);
+        assert!(config.link.direct() && !config.link.relay());
+
+        let both = direct("both", "addresses = [\"127.0.0.1\"]\nports = 40000").expect("both");
+        assert!(both.link.direct() && both.link.relay());
+        let one = both.direct_endpoint().expect("direct is on").ports;
+        assert_eq!(
+            one.range(),
+            40000..=40000,
+            "a single port is a range of one"
+        );
+        let spaced = direct(
+            "direct",
+            "addresses = [\"127.0.0.1\"]\nports = \" 40000 - 40001 \"",
+        )
+        .expect("spaces around the ends");
+        assert_eq!(
+            spaced.direct_endpoint().expect("on").ports.range(),
+            40000..=40001
+        );
+        assert_eq!(
+            direct("direct", "addresses = [\"127.0.0.1\"]\nports = \"40000\"")
+                .expect("one port as text")
+                .direct_endpoint()
+                .expect("on")
+                .ports
+                .range(),
+            40000..=40000
+        );
+    }
+
+    #[test]
+    fn the_direct_section_is_ignored_unless_direct_mode_is_on() {
+        for link in ["relay", "off"] {
+            let config = direct(link, "addresses = [\"203.0.113.5\"]\nports = 40000").expect(link);
+            assert!(config.direct_endpoint().is_none(), "{link}");
+        }
+        assert!(with("").direct_endpoint().is_none());
+    }
+
+    #[test]
+    fn bad_direct_sections_are_refused() {
+        for (link, section) in [
+            ("direct", "addresses = []\nports = 40000"),
+            ("direct", "ports = 40000"),
+            ("direct", "addresses = [\"203.0.113.5\"]"),
+            ("direct", "addresses = [\"0.0.0.0\"]\nports = 40000"),
+            ("direct", "addresses = [\"::\"]\nports = 40000"),
+            ("direct", "addresses = [\"224.0.0.1\"]\nports = 40000"),
+            ("direct", "addresses = [\"bot.example.org\"]\nports = 40000"),
+            ("direct", "addresses = [\"203.0.113.5\"]\nports = 0"),
+            ("direct", "addresses = [\"203.0.113.5\"]\nports = 70000"),
+            ("direct", "addresses = [\"203.0.113.5\"]\nports = \"0-10\""),
+            (
+                "direct",
+                "addresses = [\"203.0.113.5\"]\nports = \"40007-40000\"",
+            ),
+            (
+                "direct",
+                "addresses = [\"203.0.113.5\"]\nports = \"40000-\"",
+            ),
+            ("direct", "addresses = [\"203.0.113.5\"]\nports = \"many\""),
+            (
+                "both",
+                "addresses = [\"203.0.113.5\"]\nports = 40000\ntypo = 1",
+            ),
+            // Checked even while unused, so switching direct mode on later cannot fail.
+            ("relay", "addresses = []\nports = 40000"),
+        ] {
+            assert!(direct(link, section).is_err(), "{link}: {section}");
+        }
+        let nine: Vec<String> = (1..=9).map(|n| format!("\"203.0.113.{n}\"")).collect();
+        let section = format!("addresses = [{}]\nports = 40000", nine.join(", "));
+        assert!(
+            direct("direct", &section).is_err(),
+            "more than one answer carries"
+        );
+        let eight = &nine[..8];
+        let section = format!("addresses = [{}]\nports = 40000", eight.join(", "));
+        assert!(direct("direct", &section).is_ok());
     }
 }

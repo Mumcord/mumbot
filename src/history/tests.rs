@@ -51,6 +51,7 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
         record_images: true,
         search: true,
         unconfirmed_deletion_days: 30,
+        direct: None,
     }
 }
 
