@@ -43,7 +43,7 @@ The history module is a peer that is always there: the bot stays on the server, 
   max_messages_per_channel = 5000      # 1 to 100000, default 5000
   database = "/data/history.sqlite3"   # default: history.sqlite3 in the data directory
   ```
-  `channels` is required and not empty (opt-in: no channel is recorded unless listed). Unknown keys are errors, as everywhere in the config.
+  `channels` is required and not empty (opt-in: no channel is recorded unless listed). Unknown keys are errors, as everywhere in the config. *Since spec 07 (`specs/07-history-v2-specification.md`, FR-7.1 to FR-7.5): `0` means unlimited, the ranges are 1 to 36500 days and 1 to 100000000 messages, and `read_back_days` and `max_database_mb` are new.*
 - **FR-4.3** `server.server_cert_sha256` is accepted with the history module (it pins the shared connection), as with `peer`.
 
 ### 3.2 Recording
@@ -51,7 +51,7 @@ The history module is a peer that is always there: the bot stays on the server, 
 - **FR-4.4** After every login the bot joins `server.channel` (as before), resolves the recorded channels against the live channel tree (allow list minus deny list; `"*"` is every channel) and listens to every recorded channel other than its own (Mumble channel listeners, servers 1.4+). A channel name that does not resolve is logged as a warning and skipped.
 - **FR-4.5** A text message is recorded for every recorded channel it reaches: each channel in its channel targets, and each channel inside one of its tree targets. Messages with only session targets (private messages) are never recorded, whatever the channel list says. Messages from the server itself (no sender) are not recorded.
 - **FR-4.6** A record holds the channel key (the channel's path below the root, joined with `/`, the root being the empty string: Mumcord's key), the sender's name and certificate hash (if any), the receive time in Unix milliseconds and the message HTML exactly as received. Bodies over 8 KB (inline images) are not recorded, because history sync cannot carry them (mumcord `MAX_BODY`).
-- **FR-4.7** Retention: messages older than `retention_days` and, per channel, all but the newest `max_messages_per_channel` are deleted at start, hourly and after inserts that exceed the count. History sync reaches 7 days back at most, so longer retention is not offered.
+- **FR-4.7** Retention: messages older than `retention_days` and, per channel, all but the newest `max_messages_per_channel` are deleted at start, hourly and after inserts that exceed the count. History sync reaches 7 days back at most, so longer retention is not offered. *Replaced by spec 07, FR-7.1: both limits can be switched off with `0`; FR-7.5 adds an optional size cap.*
 - **FR-4.8** No audio is received into storage, and no message text, name or certificate hash is ever logged (counts and errors only).
 
 ### 3.3 Answering history sync (holder side, mumcord FR-1.60)
@@ -62,7 +62,7 @@ Packets, limits and rules are Mumcord's (`crates/engine/src/history_sync/core.rs
 - **FR-4.10** `areq` (who holds channel `c` in `[from, to)`): answered with `avail` (count, oldest, newest; no content) when there is something to offer, silence otherwise.
 - **FR-4.11** `hreq`: the newest 500 recorded messages of the channel in the range, oldest first, as chunked 8-byte content hashes (`hashes`); `deny` when the request is not allowed or 3 answers are already open. A new `hreq` from the same person replaces their open answer.
 - **FR-4.12** `get` (bitmap over the hash list): the selected messages as a chunked JSON array of `{ts, n, h, b}` (`part`), at most 256 KB per answer. An answer whose `get` does not arrive within 60 s is dropped.
-- **FR-4.13** Allowed requests: only from people who currently receive the channel live (in it or listening to it), clamped to the moment the bot saw them start receiving it (join, move or listen; the bot's own login for people already there), to now and to 7 days back. Requests outside that range get silence (`areq`) or `deny` (`hreq`).
+- **FR-4.13** Allowed requests: only from people who currently receive the channel live (in it or listening to it), clamped to the moment the bot saw them start receiving it (join, move or listen; the bot's own login for people already there), to now and to 7 days back. Requests outside that range get silence (`areq`) or `deny` (`hreq`). *Since spec 07, FR-7.3: the fixed 7 days are replaced by the floor of the config (`read_back_days`, else the retention, else none).*
 - **FR-4.14** Content hash: first 8 bytes of SHA-1 over `mumcord-history-v1`, channel key, `cert:<hash>` or `name:<name>`, send second and the normalized body, each followed by a zero byte (mumcord QA.48, `hash.rs`).
 - **FR-4.15** Limits: each person may make about one request per 5 s (burst 6); further packets are ignored. Outgoing packets are paced at 3 per second (burst 10), round robin per receiver, below murmur's default plugin message limit (4 per second, burst 15).
 - **FR-4.16** On a reconnect all sessions, open answers and queued packets are dropped; people are known again from the new login on.
@@ -85,7 +85,7 @@ Packets, limits and rules are Mumcord's (`crates/engine/src/history_sync/core.rs
 | # | Question (issue #2) | Decision | Why |
 | --- | --- | --- | --- |
 | Q1 | Which channels by default? | None: an explicit `channels` list is required (`"*"` for all), plus `exclude`. | Recording is a privacy decision the operator should make on purpose. |
-| Q2 | Retention and storage limits? | `retention_days` 1–7 (default 7), `max_messages_per_channel` (default 5000). | Mumcord never asks for more than 7 days, so older data would only be kept, never used. |
+| Q2 | Retention and storage limits? | `retention_days` 1–7 (default 7), `max_messages_per_channel` (default 5000). | Mumcord never asks for more than 7 days, so older data would only be kept, never used. *Superseded by spec 07, D1: Mumcord 0.11.0 asks further back; `0` = unlimited, the old values stay the defaults.* |
 | Q3 | Images stored or only referenced? | Only referenced: the message HTML is kept as received; bodies over 8 KB (inline images) are skipped. | History sync carries at most 8 KB per message; no file downloads. |
 | Q4 | How does the bot show that it records? | A fixed comment notice on every login; the name is the operator's choice (`server.name`, e.g. "History"). | Every client shows the comment; a fixed text cannot be configured away. |
 | Q5 | HTTP API for reading the history? | Not now. | Not needed for history sync; its own privacy questions. |

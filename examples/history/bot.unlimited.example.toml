@@ -1,0 +1,23 @@
+# A history bot that keeps the chat without an end. Copy to bot.toml (git-ignored) and set your
+# server. Placeholders only. Every key: docs/configuration.md. Disk usage: docs/history.md.
+
+[server]
+# Your Mumble server (1.4 or newer). Use "host.docker.internal" if it runs on this machine.
+host = "mumble.example.org"
+port = 64738
+name = "History"
+channel = "Lobby"
+# The connect password comes from SERVER_PASSWORD in .env; do not repeat it here.
+
+[history]
+channels = ["Lobby"]
+# 0 = no time limit and any number of messages per channel.
+retention_days = 0
+max_messages_per_channel = 0
+# How many days back people may read. 0 = everything the bot keeps. Set a number to keep the
+# full archive but show newly joined people only the recent part.
+read_back_days = 0
+# Safety net against a full disk: over this size (MiB) the oldest messages of all channels are
+# deleted. 0 = no cap, nothing is ever deleted. One million text messages need 0.2 to 0.5 GB.
+max_database_mb = 2048
+database = "/data/history.sqlite3"

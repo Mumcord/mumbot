@@ -50,7 +50,9 @@ channels = ["Lobby"]
 # [history]
 # channels = ["Lobby"]
 # exclude = ["AFK"]
-# retention_days = 7
-# max_messages_per_channel = 5000
+# retention_days = 7               # 0 = no time limit
+# max_messages_per_channel = 5000  # 0 = any number
+# read_back_days = 0               # how far back people may read; 0 = everything kept
+# max_database_mb = 0              # size cap of the database in MiB; 0 = no cap
 # database = "history.sqlite3"
 # backfill = true

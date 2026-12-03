@@ -135,8 +135,10 @@ and who gets it: [history.md](history.md).
 | --- | --- | --- | --- | --- |
 | `channels` | list of names, `Root/Paths` or ids | required | | Channels to record; `["*"]` records every channel. Nothing else is recorded, private messages never. Resolved at every login: the bot listens to each recorded channel other than `server.channel`. |
 | `exclude` | list of names, `Root/Paths` or ids | `[]` | | Channels never recorded; wins over `channels`. |
-| `retention_days` | number | `7` | | Days a message is kept, 1 to 7 (history sync never asks for older messages). |
-| `max_messages_per_channel` | number | `5000` | | Newest messages kept per channel, 1 to 100000. |
+| `retention_days` | number | `7` | | Days a message is kept: `0` = no time limit, otherwise 1 to 36500. |
+| `max_messages_per_channel` | number | `5000` | | Newest messages kept per channel: `0` = any number, otherwise 1 to 100000000. |
+| `read_back_days` | number | `0` | | How many days back people may read from the bot, the same for everyone: `0` = everything the bot keeps, otherwise 1 to 36500. Limits reading, not keeping. |
+| `max_database_mb` | number | `0` | | Size cap of the database in MiB: `0` = no cap, otherwise at least 16. Over the cap the oldest messages of all channels are deleted until the size is below 90 % of it ([history.md](history.md#disk-usage)). |
 | `database` | path | `history.sqlite3` in the data directory | | SQLite file with the recorded messages; created readable only by the bot's user. Use one per server. |
 | `backfill` | `true` or `false` | `true` | | After downtime the bot asks Mumcord users who share their history for the messages it missed in the recorded channels, and stores them with a note of who supplied them ([history.md](history.md#filling-gaps-after-downtime)). `false`: the bot never asks and ignores every answer. |
 

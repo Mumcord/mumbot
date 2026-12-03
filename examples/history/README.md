@@ -65,4 +65,16 @@ server.
   set `MUMBOT_MODULES: history,webhook`, add the webhook sections to `bot.toml` and keep the
   image's health check (see [examples/webhook](../webhook/)).
 
+## Keep the chat longer, or forever
+
+`bot.example.toml` keeps 7 days and 5000 messages per channel. To keep everything, start from
+[`bot.unlimited.example.toml`](bot.unlimited.example.toml) instead: `retention_days = 0` and
+`max_messages_per_channel = 0`, with `max_database_mb` as a safety net for the disk and
+`read_back_days` if newly joined people should only see the recent part. The bot's comment
+states the limits you chose. Disk usage and how to compact the database:
+[docs/history.md](../../docs/history.md#disk-usage). Mumcord 0.11.0 and newer load messages
+older than 7 days from the bot; older versions keep getting the last 7 days.
+
+`docker compose stop` ends the bot cleanly within a few seconds.
+
 Every config key: [docs/configuration.md](../../docs/configuration.md).

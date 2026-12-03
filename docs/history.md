@@ -11,6 +11,12 @@ requests exactly like a Mumcord client with "Share my channel history" switched 
 no change and nothing is installed or changed on the server. Spec:
 [`specs/04-history-specification.md`](../specs/04-history-specification.md).
 
+How long the bot keeps the chat is your choice, up to forever
+([How long it is kept](#how-long-it-is-kept), spec:
+[`specs/07-history-v2-specification.md`](../specs/07-history-v2-specification.md)). Mumcord
+before 0.11.0 asks for at most 7 days and keeps working as before; newer versions load older
+messages page by page.
+
 ## Run it
 
 ```toml
@@ -69,18 +75,84 @@ The bot logs no message texts, names or certificate hashes, only counts and erro
 
 ## How long it is kept
 
-| Key | Default | Range |
-| --- | --- | --- |
-| `retention_days` | 7 | 1 to 7 |
-| `max_messages_per_channel` | 5000 | 1 to 100000 |
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `retention_days` | 7 | 0, or 1 to 36500 | Days a message is kept. `0` = no time limit. |
+| `max_messages_per_channel` | 5000 | 0, or 1 to 100000000 | Newest messages kept per channel. `0` = any number. |
+| `read_back_days` | 0 | 0, or 1 to 36500 | How many days back people may read. `0` = everything the bot keeps. |
+| `max_database_mb` | 0 | 0, or 16 and more | Size cap of the database in MiB. `0` = no cap. |
 
-Older messages and, per channel, all but the newest `max_messages_per_channel` are deleted at
-start, every hour and right after a new message exceeds the count. Mumcord never asks for more
-than 7 days back, so a longer retention is not offered.
+A bot whose config is not touched keeps 7 days and 5000 messages per channel, as before. For a
+chat history without an end, set both `retention_days = 0` and `max_messages_per_channel = 0`
+and read [Disk usage](#disk-usage) first.
+
+**Keeping.** Messages older than `retention_days` and, per channel, all but the newest
+`max_messages_per_channel` are deleted at start, every hour and right after a new message
+exceeds the count. With `0` that part of the retention is skipped.
+
+**Reading.** `read_back_days` is one number for everyone: nobody gets a message older than it
+from the bot, whatever they ask for. It limits reading, not keeping: older messages stay in the
+database and become readable again when you raise the number or set it back to `0`. Without it,
+people can read everything the bot keeps (within the rules of
+[Who gets the history](#who-gets-the-history)). A value longer than `retention_days` adds
+nothing, because the older messages are deleted anyway.
+
+**Size cap.** `max_database_mb` is a safety net against a full disk for a bot that keeps
+everything. When the data in the database is larger than the cap, the hourly retention deletes
+the oldest messages of the whole database, oldest first across all channels, until the size is
+below 90 % of the cap, and logs one warning with the number of deleted messages. Without the
+cap nothing is ever deleted for size.
 
 To delete everything at once, stop the bot and delete the database file (and its `-wal` and
 `-shm` files next to it). Taking a channel off the list stops recording it; its rows are deleted
-by the retention within `retention_days`.
+by the retention within `retention_days` (with `retention_days = 0` they stay until you delete
+them, see [Disk usage](#disk-usage)).
+
+## Disk usage
+
+Rough numbers, measured with the bot's database format:
+
+| What | Size |
+| --- | --- |
+| One text message with its index | 0.2 to 0.5 KB (0.16 KB for a short line, 0.45 KB for 300 characters) |
+| One million text messages | 0.2 to 0.5 GB |
+| A message with a small inline picture | as large as it was sent, at most 8 KB (larger messages are not recorded) |
+
+Text alone does not fill a disk for years on a community server. What you can turn:
+`retention_days`, `max_messages_per_channel` and `max_database_mb`.
+
+How much each channel holds (stop the bot first, or work on a copy of the file):
+
+```bash
+sqlite3 history.sqlite3 "SELECT channel, COUNT(*) AS messages, SUM(LENGTH(body)) / 1024 AS text_kb,
+  date(MIN(sent_at) / 1000, 'unixepoch') AS oldest FROM message GROUP BY channel ORDER BY text_kb DESC"
+```
+
+The size the cap compares against is the data in use, not the file size:
+
+```bash
+sqlite3 history.sqlite3 "SELECT (page_count - freelist_count) * page_size / 1048576 AS used_mb,
+  page_count * page_size / 1048576 AS file_mb FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()"
+```
+
+Deleted messages free space inside the file: the bot reuses it for new messages, but the file
+itself does not shrink. To hand the space back to the disk, compact the file by hand with the
+bot stopped (it needs about the file's size as free space while it runs):
+
+```bash
+docker compose stop mumbot
+sqlite3 history.sqlite3 "VACUUM"
+docker compose start mumbot
+```
+
+To remove one channel's messages, for example after taking it off the list with unlimited
+retention: `sqlite3 history.sqlite3 "DELETE FROM message WHERE channel = 'Lobby/Old'"`, again
+with the bot stopped.
+
+**Stopping the bot.** On `SIGTERM` (what `docker stop` and systemd send) or Ctrl+C the bot stops
+answering, stores until when it received its channels, writes everything into the database file
+and exits with code 0 within 5 seconds. A hard kill or a power cut stays safe (SQLite's
+write-ahead log), it only leaves the `-wal` file to be folded in at the next start.
 
 ## Filling gaps after downtime
 
@@ -95,7 +167,9 @@ bot then never asks and ignores every answer.
 - Only the recorded channels (`channels` minus `exclude`) that it receives live again, and only
   the time it was really away: from the last moment the server answered it (stored at least
   once a minute, minus 5 seconds of clock tolerance) to the moment it received the channel
-  again. Never further back than `retention_days`, and never more than 7 days.
+  again. Never further back than `retention_days`, and never more than 7 days, also when the
+  bot keeps messages longer or without a time limit: other Mumcord clients do not answer for
+  more.
 - A channel the bot has never recorded before (first start, a channel newly added to
   `channels`, a renamed channel, a deleted database) has no gap: nothing is asked.
 - Only people with "Share my channel history" switched on in Mumcord answer, and only for
@@ -165,6 +239,16 @@ DELETE FROM message WHERE origin_cert = '<certificate hash of the holder>';
 After every login the bot sets its comment (what everyone sees when they look at the bot) to a
 fixed notice: which channels it records so Mumcord users can load messages from before they
 joined, how long messages are kept, and that private messages and voice are never recorded.
+The notice states the real limits of your config:
+
+| Config | Text |
+| --- | --- |
+| Days and count limited | "Messages are kept for 7 days (at most 5000 per channel)." |
+| Only days limited | "Messages are kept for 30 days." |
+| Only the count limited | "The newest 5000 messages per channel are kept, without a time limit." |
+| No limit | "Messages are kept without a time limit." |
+| `read_back_days` set | in addition: "People who join can read the last 14 days." |
+
 Unless `backfill = false`, it also says that after downtime the bot asks Mumcord users who share
 their history for the messages it missed in these channels. The notice cannot be configured
 away. Choose a name that makes the purpose obvious, such as
@@ -178,8 +262,11 @@ The bot answers like a Mumcord client, with Mumcord's rules (mumcord FR-1.60):
   (for [locked channels](#locked-channels) only people inside),
   and only for messages from before the moment the bot saw them start receiving it. For people
   who were already there when the bot logged in, that moment is the bot's login.
-- At most 7 days back and 500 messages per request; Mumcord asks for more with "Load earlier
-  messages".
+- As far back as the bot keeps messages, or `read_back_days` if you set it
+  ([How long it is kept](#how-long-it-is-kept)), and 500 messages per request. Mumcord before
+  0.11.0 asks for the last 7 days only and gets what it always got; newer versions page further
+  back, 500 messages at a time, by asking again for the time before the oldest message they
+  have. These rules and limits apply to every request, however far back it reaches.
 - Each person may make about one request every 5 seconds (burst 6). At most 3 answers are
   prepared at the same time, 256 KB each. An answer that is not fetched within 60 seconds is
   dropped.
@@ -247,8 +334,9 @@ there are no edits or deletions for the bot to follow.
 `history.database`, by default `history.sqlite3` in the bot's data directory (`server.data_dir`,
 `MUMBOT_DATA`, `/data` in the Docker image). The file is created readable only by the bot's user.
 Use one database per server: the rows do not say which server they came from. Back it up like any
-other personal data, or not at all: nothing is lost that the retention would not delete within a
-week anyway.
+other personal data. With the default retention nothing is lost that would not be deleted within
+a week anyway; a bot that keeps the chat for months or forever is an archive, and its file is the
+only copy.
 
 ## Docker
 

@@ -19,10 +19,14 @@ channel = "Lobby"
 channels = ["Lobby"]
 # Channels never recorded, even with "*".
 # exclude = ["AFK"]
-# How long messages are kept: 1 to 7 days (history sync never asks for more).
+# How long messages are kept, in days; 0 = no time limit.
 retention_days = 7
-# Newest messages kept per channel.
+# Newest messages kept per channel; 0 = any number.
 max_messages_per_channel = 5000
+# How many days back people may read; 0 = everything the bot keeps.
+# read_back_days = 0
+# Size cap of the database in MiB; 0 = no cap (docs/history.md, "Disk usage").
+# max_database_mb = 0
 # The database lives in the data volume next to the bot's certificate.
 database = "/data/history.sqlite3"
 # After downtime the bot asks Mumcord users who share their history for the messages it missed
