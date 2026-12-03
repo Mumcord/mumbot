@@ -20,7 +20,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mumbot::voice_settings::{VoiceConfig, VoiceSettings};
 use mumbot::webhook::{ModuleChoice, WebhookConfig};
-use mumbot::{Bot, BotConfig, Module, env, hello, modules};
+use mumbot::{Bot, BotConfig, Module, env, hello, modules, shutdown};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
         frame_ms = settings.frame_ms,
         "voice settings"
     );
-    modules::run(config, settings).await
+    modules::run_until(config, settings, shutdown::requested()).await
 }
 
 /// Command line, then environment, then the module's section, then the config's `[voice]`

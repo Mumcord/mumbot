@@ -339,6 +339,13 @@ impl Core {
         }
     }
 
+    /// The bot stops: moves the write-ahead log into the database file (FR-7.9).
+    pub fn close(&mut self) {
+        if let Err(error) = self.store.checkpoint() {
+            tracing::warn!(%error, "history: closing the database failed");
+        }
+    }
+
     /// Drops answers whose `get` never came and denies challenges nobody answered in time.
     pub fn tick(&mut self, now: i64) {
         self.serves

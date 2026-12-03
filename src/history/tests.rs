@@ -930,3 +930,4 @@ fn open_channels_need_no_proof_even_with_tokens() {
 
 mod backfill;
 mod retention;
+mod shutdown;

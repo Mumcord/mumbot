@@ -2,7 +2,9 @@
 //! sync (mumcord FR-1.60) like a Mumcord client that shares its history, so Mumcord users who
 //! were offline can load what they missed. Spec: `specs/04-history-specification.md`. After
 //! its own downtime the bot asks the same way for what it missed
-//! (`specs/06-history-backfill-specification.md`).
+//! (`specs/06-history-backfill-specification.md`). How long messages are kept and how far back
+//! people may read is the operator's choice, up to unlimited
+//! (`specs/07-history-v2-specification.md`).
 //!
 //! Nothing is added to or required by the Mumble server: the bot sits in a channel, listens to
 //! the other recorded channels, stores what it receives in a local SQLite file ([`store`]) and
@@ -32,14 +34,17 @@ use crate::Bot;
 
 /// How often queued packets go out and stale answers are dropped.
 const TICK: Duration = Duration::from_millis(100);
-/// How often the retention runs (FR-4.7).
+/// How often the retention runs (FR-4.7); with unlimited retention still for the size cap
+/// (FR-7.7).
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often the bot checks that the server still answers and stores until when it received
 /// its channels live (FR-6.3: at least once a minute).
 const ALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// Longest wait for the server's answer to that check; the answer can take until the
-/// connection's next keep-alive ping (every 5 s).
+/// Longest wait for the server's answer to that check; the answer comes after everything the
+/// bot still has queued for the server, which can take a few seconds behind its rate limit.
 const ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for that answer when the bot stops: the whole shutdown has 5 seconds (FR-7.9).
+const SHUTDOWN_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The narrow view of the bot the module needs.
 pub trait HistoryLink {
@@ -76,15 +81,17 @@ async fn blocking<T: Send + 'static>(
     .context("history worker failed")
 }
 
-/// Runs the module until the bot's event stream ends. Subscribe `events` before the login, so
-/// the module sees everyone arrive. `tokens` are the channel passwords the bot logs in with;
-/// with any, locked channels need the password proof.
+/// Runs the module until `shutdown` completes or the bot's event stream ends; either way it
+/// stores the live time and closes the database first (FR-7.9). Subscribe `events` before the
+/// login, so the module sees everyone arrive. `tokens` are the channel passwords the bot logs
+/// in with; with any, locked channels need the password proof.
 pub async fn run<L: HistoryLink>(
     config: HistoryConfig,
     tokens: Vec<String>,
     store: Store,
     link: L,
     mut events: broadcast::Receiver<Event>,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let core = Arc::new(Mutex::new(Core::new(config, tokens, store, now_millis())));
     blocking(&core, |core| core.prune(now_millis())).await?;
@@ -105,6 +112,7 @@ pub async fn run<L: HistoryLink>(
         }
     };
     tokio::pin!(checks);
+    tokio::pin!(shutdown);
     // When the core took over the current login.
     let mut synced_at = 0;
     // The protocol does not announce the channels and people already there at login, so the
@@ -146,13 +154,14 @@ pub async fn run<L: HistoryLink>(
                     synced = false;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    // The bot shuts down: store the live time once more (FR-6.3).
-                    if synced && confirm_alive(&link).await {
-                        blocking(&core, |core| core.alive(now_millis())).await?;
-                    }
-                    return Ok(());
+                    return finish(&core, &link, synced && events.is_empty()).await;
                 }
             },
+            // Requests still waiting in the event stream are not answered any more. The live
+            // time is stored only with every event handled, as below for the regular check.
+            () = &mut shutdown => {
+                return finish(&core, &link, synced && events.is_empty()).await;
+            }
             _ = tick.tick() => {
                 if !synced
                     && let Some(state) = link.state().await.filter(|s| s.session.is_some())
@@ -191,6 +200,22 @@ pub async fn run<L: HistoryLink>(
             }
         }
     }
+}
+
+/// The bot stops: stores until when it received its channels live, if `live` and the server
+/// still answers (FR-6.3), and closes the database (FR-7.9).
+async fn finish<L: HistoryLink>(core: &Arc<Mutex<Core>>, link: &L, live: bool) -> Result<()> {
+    let confirmed = live
+        && tokio::time::timeout(SHUTDOWN_ALIVE_TIMEOUT, link.alive())
+            .await
+            .unwrap_or(false);
+    blocking(core, move |core| {
+        if confirmed {
+            core.alive(now_millis());
+        }
+        core.close();
+    })
+    .await
 }
 
 /// Whether the server answered a ping within [`ALIVE_TIMEOUT`].

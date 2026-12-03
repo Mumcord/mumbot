@@ -383,6 +383,14 @@ impl Store {
         Ok(deleted)
     }
 
+    /// Moves everything from the write-ahead log into the database file and empties the log,
+    /// so a clean shutdown leaves one complete file (FR-7.9).
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     /// Deletes all but the newest `max` messages of `channel`.
     pub fn trim_channel(&self, channel: &str, max: u32) -> Result<usize> {
         Ok(self.conn.execute(
@@ -578,6 +586,23 @@ mod tests {
             summary.contains("COVERING INDEX message_channel_time"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn a_checkpoint_empties_the_write_ahead_log() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.sqlite3");
+        let store = Store::open(&path).expect("open");
+        store.insert(&record("Lobby", 1, "hi")).expect("insert");
+        let wal = dir.path().join("history.sqlite3-wal");
+        assert!(std::fs::metadata(&wal).expect("wal").len() > 0);
+        store.checkpoint().expect("checkpoint");
+        assert_eq!(std::fs::metadata(&wal).expect("wal").len(), 0);
+        // The file alone holds the message.
+        let copy = dir.path().join("copy.sqlite3");
+        std::fs::copy(&path, &copy).expect("copy");
+        let reopened = Store::open(&copy).expect("reopen");
+        assert_eq!(reopened.range_summary("Lobby", 0, 10).expect("s").count, 1);
     }
 
     #[cfg(unix)]
