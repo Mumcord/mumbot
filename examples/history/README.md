@@ -52,12 +52,17 @@ The log never shows message texts, names or certificate hashes. A warning
 `configured channel not found` means a name in `channels` or `exclude` does not exist on the
 server.
 
-## Faster loading through a relay
+## Faster loading: relay or direct
 
 With a mumpeer relay on the server, Mumcord 0.11 and newer load the history over an encrypted
 connection through the relay instead of plugin data, pictures included. The bot needs no open
 port for it; see [`../peer-with-relay`](../peer-with-relay/README.md#add-the-history-module) and
-[docs/history.md](../../docs/history.md#fast-link-through-the-relay).
+[docs/history.md](../../docs/history.md#fast-link-relay-and-direct).
+
+Without a relay, a bot on a machine with a public address can accept direct connections instead
+(or as well): set `link = "direct"` (or `"both"`), fill in `[history.direct]` in `bot.toml`, open
+the UDP ports in the firewall and uncomment the `ports:` lines in `docker-compose.yml`. See
+[docs/history.md](../../docs/history.md#direct-connections).
 
 ## Keep it running
 

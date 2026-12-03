@@ -127,7 +127,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// stores the live time and closes the database first (FR-7.9). Subscribe `events` before the
 /// login, so the module sees everyone arrive. `tokens` are the channel passwords the bot logs
 /// in with; with any, locked channels need the password proof. With `fast` the bot accepts the
-/// fast link through a relay (FR-7.13).
+/// fast link the config's `link` names: through a relay, direct, or both (FR-7.13, FR-7.14).
 pub async fn run<L: HistoryLink>(
     config: HistoryConfig,
     tokens: Vec<String>,
@@ -138,10 +138,9 @@ pub async fn run<L: HistoryLink>(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    let max_requesters = config.max_requesters;
     let (fast, local) = match fast {
         Some(setup) => (
-            Some(Arc::new(Fast::new(&setup.identity, max_requesters, out))),
+            Some(Arc::new(Fast::new(&setup.identity, &config, out))),
             setup.local,
         ),
         None => (None, None),
@@ -178,6 +177,11 @@ pub async fn run<L: HistoryLink>(
     loop {
         tokio::select! {
             event = events.recv() => {
+                // Mumcord greets a joining bot right away: its hello can wait here from before
+                // the first tick, and the core only knows the greeter after the snapshot.
+                if !synced && let Some(at) = take_over(&core, &link, fast.as_deref()).await? {
+                    (synced_at, synced) = (at, true);
+                }
                 if let (Some(fast), Ok(event)) = (&fast, &event) {
                     on_fast_event(fast, &core, &link, event).await;
                 }
@@ -229,15 +233,8 @@ pub async fn run<L: HistoryLink>(
                 return finish(&core, &link, fast.as_deref(), synced && events.is_empty()).await;
             }
             _ = tick.tick() => {
-                if !synced
-                    && let Some(state) = link.state().await.filter(|s| s.session.is_some())
-                {
-                    synced_at = now_millis();
-                    if let (Some(fast), Some(own)) = (&fast, state.session) {
-                        fast.logged_in(own);
-                    }
-                    blocking(&core, move |core| core.resync(&state, synced_at)).await?;
-                    synced = true;
+                if !synced && let Some(at) = take_over(&core, &link, fast.as_deref()).await? {
+                    (synced_at, synced) = (at, true);
                 }
                 if let Some(fast) = &fast {
                     fast.tick();
@@ -353,6 +350,24 @@ async fn next_token(tokens: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// The core takes the current login over from a snapshot of the state, once the bot is logged
+/// in. Returns when it did.
+async fn take_over<L: HistoryLink>(
+    core: &Arc<Mutex<Core>>,
+    link: &L,
+    fast: Option<&Fast>,
+) -> Result<Option<i64>> {
+    let Some(state) = link.state().await.filter(|s| s.session.is_some()) else {
+        return Ok(None);
+    };
+    let at = now_millis();
+    if let (Some(fast), Some(own)) = (fast, state.session) {
+        fast.logged_in(own);
+    }
+    blocking(core, move |core| core.resync(&state, at)).await?;
+    Ok(Some(at))
 }
 
 /// The bot stops: closes the fast link's connections, stores until when it received its

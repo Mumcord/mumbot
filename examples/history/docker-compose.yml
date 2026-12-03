@@ -26,6 +26,10 @@ services:
       - ./bot.toml:/config/bot.toml:ro
       # The bot's client certificate (its identity) and the recorded history. Keep it private.
       - mumbot-data:/data
+    # Only for link = "direct" or "both": publish the [history.direct] ports as UDP, with the
+    # same numbers inside and outside (the bot announces the port it bound in the container).
+    # ports:
+    #   - "40000-40007:40000-40007/udp"
     healthcheck:
       # The image's check asks the webhook module's /health; the history module has no listener.
       disable: true

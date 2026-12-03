@@ -13,7 +13,7 @@ What mumbot protects, what it does not (yet), and what an operator has to take c
 | Logs | Request metadata only: no keys, no passwords, no message texts. |
 | Recorded chat | Only the history bot stores messages: channel messages of the listed channels, in an owner-only SQLite file, 7 days by default and for as long as the operator configures, up to unlimited ([history.md](history.md)). Never private messages or voice. Locked channels are shared only with people inside them, after a password proof when the bot holds channel passwords ([history.md](history.md#locked-channels)). |
 | Second-hand chat | After downtime the history bot asks Mumcord users for the messages it missed (`backfill`, on by default). These messages are unsigned and second-hand: a modified client can answer with invented ones, and the bot serves them on. Only the time the bot was offline is accepted, and every such message keeps the name and certificate hash of who supplied it, so it can be traced and deleted ([history.md](history.md#filling-gaps-after-downtime)). `backfill = false` switches the asking off. |
-| History fast link | With `link = "relay"` (default) the history bot serves Mumcord 0.11 and newer through a mumpeer relay. It opens no port: both links to the relay are outgoing, it never starts a connection and never sends anything to an address a requester names, so it cannot be used to aim traffic at others. The connection is QUIC with mutual TLS pinned to the certificates the Mumble server reports, so the relay cannot read it, and only a logged-in person with a certificate who receives a recorded channel is answered. Every request gets exactly what plugin data would give that person. Bounded: `max_requesters` people (default 8), 4 requests and 5 per second (burst 20) each, 1 MB frames checked before decoding, 8 MB per answer, idle requests and connections closed. `link = "off"` turns it off ([history.md](history.md#fast-link-through-the-relay)). |
+| History fast link | With `link = "relay"` (default) the history bot serves Mumcord 0.11 and newer through a mumpeer relay and opens no port: both links to the relay are outgoing. With `link = "direct"` or `"both"` it also accepts direct connections on the UDP ports of `[history.direct]`: a port is bound only after an offer from a logged-in person with a certificate who receives a recorded channel, stays open at most 10 s without a connection and accepts only that person's certificate ([The direct port](#the-direct-port)). Either way it never starts a connection, never asks a router for a port mapping and never sends anything to an address a requester names, so it cannot be used to aim traffic at others. The connection is QUIC with mutual TLS pinned to the certificates the Mumble server reports, so a relay cannot read it. Every request gets exactly what plugin data would give that person. Bounded: `max_requesters` people (default 8), one connection attempt per person, 4 requests and 5 per second (burst 20) each, 1 MB frames checked before decoding, 8 MB per answer, idle requests and connections closed. `link = "off"` turns it off ([history.md](history.md#fast-link-relay-and-direct)). |
 | Docker | Non-root user (uid 10001); the examples add a read-only root filesystem, no capabilities and `no-new-privileges`. |
 
 ## API keys
@@ -85,6 +85,32 @@ seconds and has its own rate limit. Edits and deletions are carried out only whe
 the author's own certificate as the server reports it; a deleted message leaves only a marker
 without text or name, and the bot serves only changes it verified itself. It cannot recall a
 message from people who already saw it.
+
+## The direct port
+
+Direct mode of the history bot (`link = "direct"` or `"both"`) is the only listener on the
+network besides an HTTP API you open on purpose. It is off by default and needs the operator's
+explicit `[history.direct]` section, which replaces the consent question a Mumcord user gets
+before direct connections.
+
+- **Who can open it.** Nobody on the internet can make the bot bind a port. A port is bound only
+  after an offer that came through the Mumble server from a logged-in person with a certificate,
+  who said in their hello that they speak history sync v2 and who receives a recorded channel.
+  One attempt per person runs at a time, and at most `max_requesters` people are served.
+- **Who can connect.** The handshake is mutual TLS pinned to the certificate the Mumble server
+  reports for that person: anyone else, including someone who saw the address and port, cannot
+  complete it. A port without a connection after 10 seconds is closed again; a connected port
+  closes with its connection (60 seconds without requests, the person leaving, the bot
+  reconnecting or stopping).
+- **No reflection or amplification.** The bot never dials an address named in an offer
+  (`accept_only` in Mumcord's connection library) and never asks a router to open a port. It
+  only answers packets that reach its own port, and QUIC answers an address it has not verified
+  with at most three times what it received.
+- **What is revealed.** People who connect learn the addresses the operator configured, which
+  belong to a server run on purpose. The bot announces nothing it found itself, such as a local
+  network address. The logs never carry addresses.
+- **Firewall.** Open only the configured UDP range. It holds at most one port per person
+  connected directly.
 
 ## The bot's client certificate (its identity)
 

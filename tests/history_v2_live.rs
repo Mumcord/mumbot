@@ -148,6 +148,7 @@ fn history_config(dir: &Path, name: &str, read_back_days: u32) -> Arc<WebhookCon
             record_images: true,
             search: true,
             unconfirmed_deletion_days: 30,
+            direct: None,
         }),
         plugins: None,
         voice: Default::default(),
