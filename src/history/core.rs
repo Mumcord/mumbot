@@ -30,6 +30,7 @@ use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 
 use super::config::HistoryConfig;
 use super::hash::{Content, content_hash};
+use super::images;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use super::store::{Record, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
@@ -47,8 +48,11 @@ pub const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const SERVE_TTL_MS: i64 = 60_000;
 /// Most answers prepared at the same time.
 pub const MAX_SERVES: usize = 3;
-/// Messages with a larger body (e.g. inline images) are neither recorded nor synced.
+/// Largest body as sent: with pictures in reference form when they are recorded (FR-7.30),
+/// complete on the v1 path (FR-7.32).
 pub const MAX_BODY: usize = 8 * 1024;
+/// Largest recorded message with its pictures inline (FR-7.30).
+pub const MAX_MESSAGE: usize = 1 << 20;
 /// Largest message stream of one answer.
 pub const MAX_STREAM: usize = 256 * 1024;
 /// Requests per person: refill rate per second and burst.
@@ -317,7 +321,8 @@ impl Core {
         Ok(())
     }
 
-    /// Applies the retention (FR-4.7, FR-7.1) and then the size cap (FR-7.5).
+    /// Applies the retention (FR-4.7, FR-7.1) and the size cap (FR-7.5), then removes unused
+    /// pictures and returns free space (FR-7.6, FR-7.33).
     pub fn prune(&mut self, now: i64) {
         let before = self.config.retention_ms().map(|keep| now - keep);
         match self.store.prune(before, self.config.max_messages()) {
@@ -325,17 +330,21 @@ impl Core {
             Ok(deleted) => tracing::info!(deleted, "history: retention removed old messages"),
             Err(error) => tracing::warn!(%error, "history: applying the retention failed"),
         }
-        let Some(cap) = self.config.max_database_bytes() else {
-            return;
-        };
-        match self.store.shrink_below(cap) {
+        if let Some(cap) = self.config.max_database_bytes() {
+            match self.store.shrink_below(cap) {
+                Ok(0) => {}
+                Ok(deleted) => tracing::warn!(
+                    deleted,
+                    max_database_mb = self.config.max_database_mb,
+                    "history: the database was over max_database_mb, removed its oldest messages"
+                ),
+                Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
+            }
+        }
+        match self.store.collect_garbage() {
             Ok(0) => {}
-            Ok(deleted) => tracing::warn!(
-                deleted,
-                max_database_mb = self.config.max_database_mb,
-                "history: the database was over max_database_mb, removed its oldest messages"
-            ),
-            Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
+            Ok(pictures) => tracing::info!(pictures, "history: removed unused pictures"),
+            Err(error) => tracing::warn!(%error, "history: removing unused pictures failed"),
         }
     }
 
@@ -796,6 +805,18 @@ pub fn unresolved<'a>(config: &'a HistoryConfig, state: &ServerState) -> Vec<&'a
         .collect()
 }
 
+/// Whether a body is small enough to record (FR-4.6, FR-7.30): with `record_images` its text
+/// without the pictures it can store as references is at most [`MAX_BODY`] and the whole
+/// message at most [`MAX_MESSAGE`]; without, the whole body is at most [`MAX_BODY`].
+fn recordable(config: &HistoryConfig, body: &str) -> bool {
+    if body.len() <= MAX_BODY {
+        return true;
+    }
+    config.record_images
+        && body.len() <= MAX_MESSAGE
+        && images::to_references(body).0.len() <= MAX_BODY
+}
+
 /// The records a text message makes (FR-4.5, FR-4.6): one per recorded channel it reaches
 /// that the bot receives live. Private messages and server messages make none.
 pub fn records_for(
@@ -814,7 +835,7 @@ pub fn records_for(
     let Some(sender) = state.users.get(&actor) else {
         return Vec::new();
     };
-    if message.message.len() > MAX_BODY {
+    if !recordable(config, &message.message) {
         return Vec::new();
     }
     let live: HashSet<u32> = std::iter::once(own.channel_id)

@@ -1,5 +1,5 @@
 //! The `[history]` section of the bot's config file (spec 04, FR-4.2; spec 06, FR-6.1; spec 07,
-//! FR-7.1 to FR-7.5).
+//! FR-7.1 to FR-7.5, FR-7.10, FR-7.30, FR-7.42).
 
 use std::path::PathBuf;
 
@@ -18,6 +18,8 @@ const MIN_DATABASE_MB: u32 = 16;
 /// In every limit of this section `0` switches the limit off.
 const UNLIMITED: u32 = 0;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_REQUESTERS: u8 = 8;
+const MAX_MAX_REQUESTERS: u8 = 64;
 /// The `channels` entry that stands for every channel.
 pub const ALL_CHANNELS: &str = "*";
 
@@ -49,6 +51,38 @@ pub struct HistoryConfig {
     /// (spec 06, FR-6.1).
     #[serde(default = "default_backfill")]
     pub backfill: bool,
+    /// Which fast links (history sync v2 over a peer-to-peer connection) the bot accepts.
+    #[serde(default)]
+    pub link: Link,
+    /// How many people the bot serves over the fast link at the same time.
+    #[serde(default = "default_max_requesters")]
+    pub max_requesters: u8,
+    /// Whether messages with inline pictures are recorded, the pictures stored once each.
+    #[serde(default = "default_record_images")]
+    pub record_images: bool,
+}
+
+/// The fast links the bot accepts (FR-7.10). The bot never starts a connection itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Link {
+    /// Plugin data (v1) only.
+    Off,
+    /// Through a relay on the server that allows history; needs no open port.
+    #[default]
+    Relay,
+    /// Straight to the bot's own UDP ports. Not available yet (spec 07, step B4).
+    Direct,
+    /// Relay and direct. Not available yet (spec 07, step B4).
+    Both,
+}
+
+fn default_max_requesters() -> u8 {
+    DEFAULT_MAX_REQUESTERS
+}
+
+fn default_record_images() -> bool {
+    true
 }
 
 fn default_backfill() -> bool {
@@ -92,6 +126,15 @@ impl HistoryConfig {
         }
         if self.max_database_mb != UNLIMITED && self.max_database_mb < MIN_DATABASE_MB {
             bail!("[history] max_database_mb must be 0 (no cap) or at least {MIN_DATABASE_MB}");
+        }
+        if !(1..=MAX_MAX_REQUESTERS).contains(&self.max_requesters) {
+            bail!("[history] max_requesters must be 1 to {MAX_MAX_REQUESTERS}");
+        }
+        if matches!(self.link, Link::Direct | Link::Both) {
+            bail!(
+                "[history] link = \"direct\" and \"both\" are not available yet; use \"relay\" \
+                 (works without an open port) or \"off\""
+            );
         }
         Ok(())
     }
@@ -238,6 +281,31 @@ mod tests {
                  max_messages_per_channel = 0\nmax_database_mb = 16"
             ));
             assert_eq!(other.floor(now), floor);
+        }
+    }
+
+    #[test]
+    fn the_fast_link_and_pictures_have_safe_defaults_and_ranges() {
+        let defaults = with("");
+        assert_eq!(defaults.link, Link::Relay);
+        assert_eq!(defaults.max_requesters, 8);
+        assert!(defaults.record_images);
+        let set = with("link = \"off\"\nmax_requesters = 64\nrecord_images = false");
+        assert_eq!(set.link, Link::Off);
+        assert_eq!(set.max_requesters, 64);
+        assert!(!set.record_images);
+        for bad in [
+            "max_requesters = 0",
+            "max_requesters = 65",
+            "link = \"sometimes\"",
+            // Direct connections need an addition to mumcord-p2p first (spec 07, step B4).
+            "link = \"direct\"",
+            "link = \"both\"",
+        ] {
+            assert!(
+                parse(&format!("channels = [\"Lobby\"]\n{bad}")).is_err(),
+                "{bad}"
+            );
         }
     }
 }

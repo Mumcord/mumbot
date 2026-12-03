@@ -352,7 +352,10 @@ pub(crate) mod tests {
         let (referenced, images) = to_references(&body);
         assert_eq!(images.len(), 1);
         let (image, bytes) = &images[0];
-        assert_eq!((image.width, image.height, image.kind), (1, 1, ImageKind::Png));
+        assert_eq!(
+            (image.width, image.height, image.kind),
+            (1, 1, ImageKind::Png)
+        );
         assert_eq!(image.size as usize, bytes.len());
         assert_eq!(
             referenced,

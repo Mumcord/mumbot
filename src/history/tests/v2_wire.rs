@@ -893,7 +893,10 @@ fn requests_match_mumcords_encoder_byte_for_byte() {
 fn answers_match_mumcords_encoder_byte_for_byte() {
     let mut k2 = KEY;
     k2[0] = 1;
-    let refs = vec![MessageRef { k: KEY, ts: TS }, MessageRef { k: k2, ts: TS + 1 }];
+    let refs = vec![
+        MessageRef { k: KEY, ts: TS },
+        MessageRef { k: k2, ts: TS + 1 },
+    ];
     let mut answers = vec![
         (
             "ans_refs_floor".to_owned(),
@@ -920,7 +923,11 @@ fn answers_match_mumcords_encoder_byte_for_byte() {
             },
             true,
         ),
-        ("ans_chal".to_owned(), Answer::Chal { nonce: [9; 16] }, false),
+        (
+            "ans_chal".to_owned(),
+            Answer::Chal { nonce: [9; 16] },
+            false,
+        ),
     ];
     for (name, why) in [
         ("not_allowed", DenyReason::NotAllowed),
@@ -936,7 +943,11 @@ fn answers_match_mumcords_encoder_byte_for_byte() {
     for (name, answer, last) in answers {
         let bytes = fixture(&name);
         assert_eq!(encode_answer(&answer, last), bytes, "{name}");
-        assert_eq!(decode_answer(&bytes), Ok(AnswerFrame { answer, last }), "{name}");
+        assert_eq!(
+            decode_answer(&bytes),
+            Ok(AnswerFrame { answer, last }),
+            "{name}"
+        );
     }
 }
 
@@ -982,7 +993,13 @@ fn reference_keys_match_mumcords_ref_key() {
             Some("0123456789abcdef0123456789abcdef01234567"),
             "x",
         ),
-        ("ref_picture", "Lobby", "Alice", Some("aa"), picture.as_str()),
+        (
+            "ref_picture",
+            "Lobby",
+            "Alice",
+            Some("aa"),
+            picture.as_str(),
+        ),
     ] {
         let content = Content {
             channel,

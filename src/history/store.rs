@@ -2,15 +2,28 @@
 //!
 //! Every stored field is listed in `docs/history.md`. The file is created owner-only on Unix,
 //! because it holds chat contents.
+//!
+//! From schema version 3 (spec 07, section 7) bodies are stored with their inline pictures in
+//! reference form ([`super::images`]) and every picture once, keyed by its SHA-256, in the table
+//! `picture`; reads for the v1 path and the backfill put the pictures back, so they see the
+//! bodies exactly as received. Each message also stores its v2 reference key.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use super::hash::{Content, REF_KEY_LEN, ref_key};
+use super::images::{self, ImageRef};
 
 /// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
-/// backfilled messages and the table `channel_state`.
-const SCHEMA_VERSION: i64 = 2;
+/// backfilled messages and the table `channel_state`; version 3 (spec 07) the reference keys,
+/// the pictures and incremental auto-vacuum.
+const SCHEMA_VERSION: i64 = 3;
+/// `PRAGMA auto_vacuum` value of incremental auto-vacuum.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+/// Free pages returned to the file system per step after a retention run (FR-7.6).
+const VACUUM_STEP_PAGES: u32 = 256;
 
 /// One recorded channel message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +63,19 @@ pub struct Gap {
     pub to: i64,
     /// Attempts of the retry plan already made.
     pub attempts: u32,
+}
+
+/// A stored message as the v2 holder serves it: the body in reference form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub id: i64,
+    pub sender_name: String,
+    pub sender_cert: Option<String>,
+    pub sent_at: i64,
+    /// The body with its pictures in reference form, as stored.
+    pub body: String,
+    /// The bot got the message by backfill (FR-7.24).
+    pub backfilled: bool,
 }
 
 /// A message's send time and, if it was backfilled, who supplied it and when.
@@ -132,43 +158,102 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        if version < 3 {
+            if version > 0 {
+                let messages: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM message", [], |row| row.get(0))?;
+                tracing::info!(
+                    messages,
+                    "history: upgrading the database to schema version 3 (reference keys and \
+                     pictures stored once)"
+                );
+            }
+            let tx = conn.transaction()?;
+            // As in step 2, an older mumbot may have opened the file in between.
+            let migrated: bool = tx.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('message') WHERE name = 'ref_key'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !migrated {
+                tx.execute_batch("ALTER TABLE message ADD COLUMN ref_key BLOB;")?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS message_channel_ref ON message (channel, ref_key);
+                 CREATE TABLE IF NOT EXISTS picture (
+                     sha256 BLOB PRIMARY KEY,
+                     size INTEGER NOT NULL,
+                     type TEXT NOT NULL,
+                     width INTEGER NOT NULL,
+                     height INTEGER NOT NULL,
+                     bytes BLOB NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS message_picture (
+                     message INTEGER NOT NULL,
+                     picture BLOB NOT NULL,
+                     PRIMARY KEY (message, picture)
+                 );
+                 CREATE INDEX IF NOT EXISTS message_picture_picture ON message_picture (picture);
+                 CREATE TRIGGER IF NOT EXISTS message_deleted AFTER DELETE ON message BEGIN
+                     DELETE FROM message_picture WHERE message = old.id;
+                 END;",
+            )?;
+            convert_rows(&tx)?;
+            tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
+            // The mode of an existing file changes only with a full VACUUM (FR-7.6).
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+        }
         Ok(Self { conn })
     }
 
     pub fn insert(&self, record: &Record) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO message (channel, sent_at, sender_name, sender_cert, body)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+        let tx = self.conn.unchecked_transaction()?;
+        let (body, pictures) = images::to_references(&record.body);
+        tx.execute(
+            "INSERT INTO message (channel, sent_at, sender_name, sender_cert, body, ref_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 record.channel,
                 record.sent_at,
                 record.sender_name,
                 record.sender_cert,
-                record.body
+                body,
+                key_of(record, &body)
             ],
         )?;
+        store_pictures(&tx, tx.last_insert_rowid(), &pictures)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Stores a message `origin` supplied at `now`; `record.sent_at` is the holder's send time
     /// (FR-6.15, FR-6.16).
     pub fn insert_backfilled(&self, record: &Record, origin: &Origin, now: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let (body, pictures) = images::to_references(&record.body);
+        tx.execute(
             "INSERT INTO message
                  (channel, sent_at, sender_name, sender_cert, body,
-                  origin_name, origin_cert, backfilled_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                  origin_name, origin_cert, backfilled_at, ref_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.channel,
                 record.sent_at,
                 record.sender_name,
                 record.sender_cert,
-                record.body,
+                body,
                 origin.name,
                 origin.cert,
-                now
+                now,
+                key_of(record, &body)
             ],
         )?;
+        store_pictures(&tx, tx.last_insert_rowid(), &pictures)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -296,7 +381,133 @@ impl Store {
                 body: row.get(5)?,
             })
         })?;
+        let mut records = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for record in &mut records {
+            record.body = self.restore(&record.body)?;
+        }
+        Ok(records)
+    }
+
+    /// `body` with its pictures inline again, exactly as received.
+    pub fn restore(&self, body: &str) -> Result<String> {
+        let mut failed = None;
+        let restored = images::restore(body, |image| match self.picture(image) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failed = Some(error);
+                None
+            }
+        });
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(restored.into_owned()),
+        }
+    }
+
+    /// The bytes of a stored picture, if it is there and matches the reference.
+    pub fn picture(&self, image: &ImageRef) -> Result<Option<Vec<u8>>> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT bytes FROM picture WHERE sha256 = ?1 AND size = ?2",
+                params![image.hash.as_slice(), image.size],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(bytes)
+    }
+
+    /// The newest (`newest_first`) or oldest `limit` messages of `channel` sent in `[from, to)`
+    /// with their reference keys, oldest first; only bodies of at most `max_body` bytes as
+    /// stored.
+    pub fn refs_between(
+        &self,
+        channel: &str,
+        (from, to): (i64, i64),
+        limit: u32,
+        newest_first: bool,
+        max_body: usize,
+    ) -> Result<Vec<([u8; REF_KEY_LEN], i64)>> {
+        let order = if newest_first { "DESC" } else { "ASC" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT * FROM (
+                 SELECT ref_key, sent_at, id FROM message
+                 WHERE channel = ?1 AND sent_at >= ?2 AND sent_at < ?3 AND length(body) <= ?5
+                     AND ref_key IS NOT NULL
+                 ORDER BY sent_at {order}, id {order}
+                 LIMIT ?4)
+             ORDER BY sent_at, id"
+        ))?;
+        let max_body = i64::try_from(max_body).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![channel, from, to, limit, max_body], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut refs = Vec::new();
+        for row in rows {
+            let (key, sent_at) = row?;
+            // Written by this store, always 16 bytes; anything else is not served.
+            if let Ok(key) = key.try_into() {
+                refs.push((key, sent_at));
+            }
+        }
+        Ok(refs)
+    }
+
+    /// The messages of `channel` with reference key `key` sent in `[from, to)`.
+    pub fn messages_by_ref(
+        &self,
+        channel: &str,
+        key: &[u8; REF_KEY_LEN],
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Stored>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, sender_name, sender_cert, sent_at, body, origin_cert IS NOT NULL
+             FROM message
+             WHERE channel = ?1 AND ref_key = ?2 AND sent_at >= ?3 AND sent_at < ?4
+             ORDER BY sent_at, id",
+        )?;
+        let rows = stmt.query_map(params![channel, key.as_slice(), from, to], |row| {
+            Ok(Stored {
+                id: row.get(0)?,
+                sender_name: row.get(1)?,
+                sender_cert: row.get(2)?,
+                sent_at: row.get(3)?,
+                body: row.get(4)?,
+                backfilled: row.get(5)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn remove_orphan_pictures(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM picture WHERE sha256 NOT IN (SELECT picture FROM message_picture)",
+            [],
+        )?)
+    }
+
+    /// Removes pictures no message references any more (FR-7.33) and returns free pages to the
+    /// file system in small steps (FR-7.6). Returns how many pictures were removed.
+    pub fn collect_garbage(&self) -> Result<usize> {
+        let removed = self.remove_orphan_pictures()?;
+        loop {
+            let free: i64 = self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+            if free == 0 {
+                break;
+            }
+            self.conn
+                .execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_STEP_PAGES});"))?;
+            let left: i64 = self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+            if left >= free {
+                break;
+            }
+        }
+        Ok(removed)
     }
 
     /// Count and time span of `channel`'s messages sent in `[from, to)`.
@@ -378,6 +589,8 @@ impl Store {
                      SELECT id FROM message ORDER BY sent_at, id LIMIT ?1)",
                 [batch],
             )?;
+            // Pictures of the deleted messages free their space only once they are gone too.
+            self.remove_orphan_pictures()?;
             size = self.live_bytes()?;
         }
         Ok(deleted)
@@ -400,6 +613,74 @@ impl Store {
             params![channel, max],
         )?)
     }
+}
+
+/// The reference key of `record` with its body in reference form.
+fn key_of(record: &Record, body: &str) -> Vec<u8> {
+    ref_key(&Content {
+        channel: &record.channel,
+        sender_name: &record.sender_name,
+        sender_cert_hash: record.sender_cert.as_deref(),
+        sent_at: record.sent_at,
+        body,
+    })
+    .to_vec()
+}
+
+/// Stores the pictures of message `id`, each picture once per database.
+fn store_pictures(tx: &Transaction<'_>, id: i64, pictures: &[(ImageRef, Vec<u8>)]) -> Result<()> {
+    for (image, bytes) in pictures {
+        tx.execute(
+            "INSERT OR IGNORE INTO picture (sha256, size, type, width, height, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                image.hash.as_slice(),
+                image.size,
+                image.kind.name(),
+                image.width,
+                image.height,
+                bytes
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO message_picture (message, picture) VALUES (?1, ?2)",
+            params![id, image.hash.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Migration to version 3: bodies into reference form with their pictures stored once, and the
+/// reference key of every row that has none yet. Every row is kept.
+fn convert_rows(tx: &Transaction<'_>) -> Result<()> {
+    let rows: Vec<(i64, Record)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, channel, sent_at, sender_name, sender_cert, body FROM message
+             WHERE ref_key IS NULL OR body LIKE '%data:image/%'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                Record {
+                    channel: row.get(1)?,
+                    sent_at: row.get(2)?,
+                    sender_name: row.get(3)?,
+                    sender_cert: row.get(4)?,
+                    body: row.get(5)?,
+                },
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, record) in rows {
+        let (body, pictures) = images::to_references(&record.body);
+        tx.execute(
+            "UPDATE message SET body = ?2, ref_key = ?3 WHERE id = ?1",
+            params![id, body, key_of(&record, &body)],
+        )?;
+        store_pictures(tx, id, &pictures)?;
+    }
+    Ok(())
 }
 
 /// Creates the file owner-only if it does not exist yet; SQLite would create it with the
@@ -659,7 +940,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("version");
-            assert_eq!(version, 2);
+            assert_eq!(version, 3);
         }
 
         // A downgrade in between sets the version back; the next upgrade must still work.
@@ -678,7 +959,7 @@ mod tests {
         let path = dir.path().join("history.sqlite3");
         let newer = Connection::open(&path).expect("open");
         newer
-            .pragma_update(None, "user_version", 3)
+            .pragma_update(None, "user_version", 4)
             .expect("version");
         drop(newer);
         assert!(Store::open(&path).is_err());
@@ -742,5 +1023,233 @@ mod tests {
             .expect("forget");
         assert_eq!(store.channel_state("Raid").expect("state"), None);
         assert!(store.channel_state("Lobby").expect("state").is_some());
+    }
+
+    fn with_picture(text: &str) -> String {
+        let png = crate::history::images::tests::TEST_PNG;
+        format!("<p>{text} <img src=\"data:image/png;base64,{png}\"></p>")
+    }
+
+    fn count(store: &Store, table: &str) -> i64 {
+        store
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count")
+    }
+
+    fn stored_keys(store: &Store) -> Vec<(String, Vec<u8>)> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT body, ref_key FROM message ORDER BY id")
+            .expect("query");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows")
+    }
+
+    #[test]
+    fn a_version_2_database_is_migrated_to_3_once_and_v1_reads_are_unchanged() {
+        use crate::history::hash::{content_hash, ref_key};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.sqlite3");
+        // The schema exactly as mumbot 0.7 (spec 06) wrote it.
+        let old = Connection::open(&path).expect("open");
+        old.execute_batch(
+            "CREATE TABLE message (
+                 id INTEGER PRIMARY KEY,
+                 channel TEXT NOT NULL,
+                 sent_at INTEGER NOT NULL,
+                 sender_name TEXT NOT NULL,
+                 sender_cert TEXT,
+                 body TEXT NOT NULL,
+                 origin_name TEXT,
+                 origin_cert TEXT,
+                 backfilled_at INTEGER
+             );
+             CREATE INDEX message_channel_time ON message (channel, sent_at);
+             CREATE TABLE channel_state (
+                 channel TEXT PRIMARY KEY,
+                 live_until INTEGER NOT NULL,
+                 gap_from INTEGER,
+                 gap_to INTEGER,
+                 gap_attempts INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO channel_state (channel, live_until) VALUES ('Lobby', 99);
+             PRAGMA user_version = 2;",
+        )
+        .expect("version 2");
+        let originals = [
+            record("Lobby", 10, "<p>plain</p>"),
+            record("Lobby", 20, &with_picture("first")),
+            record("Lobby", 30, &with_picture("same picture again")),
+            Record {
+                sender_cert: None,
+                ..record("Raid/Team", 40, "guest")
+            },
+        ];
+        for r in &originals {
+            old.execute(
+                "INSERT INTO message (channel, sent_at, sender_name, sender_cert, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![r.channel, r.sent_at, r.sender_name, r.sender_cert, r.body],
+            )
+            .expect("row");
+        }
+        old.execute(
+            "UPDATE message SET origin_name = 'Bot', origin_cert = 'cc', backfilled_at = 50
+             WHERE sent_at = 40",
+            [],
+        )
+        .expect("origin");
+        drop(old);
+        fn content(r: &Record) -> Content<'_> {
+            Content {
+                channel: &r.channel,
+                sender_name: &r.sender_name,
+                sender_cert_hash: r.sender_cert.as_deref(),
+                sent_at: r.sent_at,
+                body: &r.body,
+            }
+        }
+        for _ in 0..2 {
+            let store = Store::open(&path).expect("migrate, then reopen");
+            let mut read = store.messages_between("Lobby", 0, 100, 10).expect("rows");
+            read.extend(
+                store
+                    .messages_between("Raid/Team", 0, 100, 10)
+                    .expect("rows"),
+            );
+            // The v1 path sees every row exactly as received, so its hashes are unchanged.
+            assert_eq!(read, originals);
+            for (now, before) in read.iter().zip(&originals) {
+                assert_eq!(content_hash(&content(now)), content_hash(&content(before)));
+            }
+            let keys = stored_keys(&store);
+            assert_eq!(keys.len(), 4, "every row is kept");
+            for ((body, key), original) in keys.iter().zip(&originals) {
+                assert_eq!(*key, ref_key(&content(original)).to_vec());
+                assert!(!body.contains("data:image/"), "stored in reference form");
+            }
+            assert_eq!(
+                count(&store, "picture"),
+                1,
+                "the shared picture is stored once"
+            );
+            assert_eq!(count(&store, "message_picture"), 2);
+            assert_eq!(store.origins("Raid/Team").expect("o")[0].0, 40);
+            assert_eq!(
+                store.channel_state("Lobby").expect("s").map(|s| s.0),
+                Some(99)
+            );
+            let pragma = |name: &str| -> i64 {
+                store
+                    .conn
+                    .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                    .expect("pragma")
+            };
+            assert_eq!(pragma("user_version"), 3);
+            assert_eq!(pragma("auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        }
+    }
+
+    #[test]
+    fn pictures_are_stored_once_and_removed_when_no_message_uses_them() {
+        let store = Store::in_memory().expect("store");
+        store
+            .insert(&record("Lobby", 10, &with_picture("a")))
+            .expect("insert");
+        store
+            .insert(&record("Raid", 20, &with_picture("b")))
+            .expect("insert");
+        store.insert(&record("Lobby", 30, "text")).expect("insert");
+        assert_eq!(count(&store, "picture"), 1);
+        let image = crate::history::images::references(&stored_keys(&store)[0].0)[0];
+        assert_eq!(
+            store.picture(&image).expect("picture").map(|b| b.len()),
+            Some(image.size as usize)
+        );
+        let wrong_size = ImageRef {
+            size: image.size + 1,
+            ..image
+        };
+        assert_eq!(store.picture(&wrong_size).expect("picture"), None);
+        // One user left: the picture stays.
+        store.prune(Some(15), None).expect("prune");
+        assert_eq!(store.collect_garbage().expect("gc"), 0);
+        assert_eq!(count(&store, "picture"), 1);
+        // None left: it goes at the next retention run.
+        store.prune(Some(25), None).expect("prune");
+        assert_eq!(count(&store, "message_picture"), 0);
+        assert_eq!(store.collect_garbage().expect("gc"), 1);
+        assert_eq!(count(&store, "picture"), 0);
+        assert_eq!(count(&store, "message"), 1);
+    }
+
+    #[test]
+    fn references_are_listed_by_range_and_found_by_key() {
+        use crate::history::hash::ref_key;
+        let store = Store::in_memory().expect("store");
+        for at in [10, 20, 30, 40] {
+            store
+                .insert(&record("Lobby", at, &format!("m{at}")))
+                .expect("insert");
+        }
+        store
+            .insert_backfilled(
+                &record("Lobby", 50, "late"),
+                &Origin {
+                    name: "Bot".to_owned(),
+                    cert: "cc".to_owned(),
+                },
+                60,
+            )
+            .expect("backfilled");
+        let times = |refs: Vec<([u8; REF_KEY_LEN], i64)>| -> Vec<i64> {
+            refs.into_iter().map(|r| r.1).collect()
+        };
+        let back = store
+            .refs_between("Lobby", (10, 50), 2, true, 8192)
+            .expect("refs");
+        assert_eq!(times(back), [30, 40], "newest two, oldest first");
+        let fwd = store
+            .refs_between("Lobby", (10, 50), 2, false, 8192)
+            .expect("refs");
+        assert_eq!(times(fwd), [10, 20], "oldest two");
+        assert_eq!(
+            times(
+                store
+                    .refs_between("Lobby", (0, 100), 10, true, 2)
+                    .expect("refs")
+            ),
+            Vec::<i64>::new(),
+            "bodies over the limit are not listed"
+        );
+        let late = record("Lobby", 50, "late");
+        let key = ref_key(&Content {
+            channel: "Lobby",
+            sender_name: &late.sender_name,
+            sender_cert_hash: late.sender_cert.as_deref(),
+            sent_at: 50,
+            body: "late",
+        });
+        let found = store.messages_by_ref("Lobby", &key, 45, 56).expect("found");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].backfilled);
+        assert_eq!(found[0].body, "late");
+        assert!(
+            store
+                .messages_by_ref("Lobby", &key, 0, 50)
+                .expect("none")
+                .is_empty()
+        );
+        assert!(
+            store
+                .messages_by_ref("Raid", &key, 0, 100)
+                .expect("none")
+                .is_empty()
+        );
     }
 }
