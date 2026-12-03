@@ -15,7 +15,8 @@ How long the bot keeps the chat is your choice, up to forever
 ([How long it is kept](#how-long-it-is-kept), spec:
 [`specs/07-history-v2-specification.md`](../specs/07-history-v2-specification.md)). Mumcord
 before 0.11.0 asks for at most 7 days and keeps working as before; newer versions load older
-messages page by page.
+messages page by page, and quickly over the [fast link](#fast-link-through-the-relay) when the
+server has a relay that allows it.
 
 ## Run it
 
@@ -54,22 +55,39 @@ means every channel). For each message the bot stores one row in its SQLite file
 | sent_at | When the bot received the message (Unix milliseconds); Mumble has no server timestamps. For a [backfilled](#filling-gaps-after-downtime) message: the send time the holder supplied, corrected for the holder's clock, so the message sorts into its real place. |
 | sender_name | The sender's name at that moment. |
 | sender_cert | The SHA-1 hash of the sender's client certificate, if they have one. |
-| body | The message HTML exactly as received: text, formatting, links, quotes and replies, and image references (`<img src="…">`). |
+| body | The message HTML as received: text, formatting, links, quotes and replies, and image references (`<img src="…">`). Inline pictures are stored once each in the table `picture` and replaced in the body by a reference (`data-mumcord-image="<sha256>:<size>:<type>:<width>x<height>"`); the bot puts them back before it sends a body over plugin data, so that path sees the body exactly as received. |
+| ref_key | The message's reference key of history sync v2 (16 bytes over channel, sender and text), computed exactly as Mumcord does. |
 | origin_name | Empty for messages the bot recorded itself. For a backfilled message: the name of the person whose client supplied it. |
 | origin_cert | Empty for recorded messages. For a backfilled message: the SHA-1 hash of that person's client certificate. |
 | backfilled_at | Empty for recorded messages. For a backfilled message: when the bot stored it (Unix milliseconds). |
 
 Next to the messages the bot keeps one row per recorded channel in the table `channel_state`:
 until when it received the channel live (`live_until`) and the gap it still asks others for
-(`gap_from`, `gap_to`, `gap_attempts`). An older database is upgraded at the first start of the
-new version; all messages are kept.
+(`gap_from`, `gap_to`, `gap_attempts`). The table `picture` holds each stored picture once: its
+SHA-256, size, type (png, jpeg, gif or webp), pixel size and bytes; `message_picture` links the
+messages to them. A picture no message uses any more is removed by the next retention run.
+
+An older database is upgraded at the first start of the new version; all messages are kept. The
+upgrade to schema version 3 (this version) converts every stored picture to the form above,
+computes the reference keys and compacts the file once, which can take a moment on a large
+database; the bot logs one line before it starts. Make a copy of the file before the first start
+of a new version. A database written by a newer mumbot is refused.
 
 Never recorded:
 
 - **Private messages**, whatever the channel list says.
 - **Voice**: the bot stores no audio.
-- Messages from the server itself, channels outside the list, and messages larger than 8 KB
-  (inline images; history sync cannot carry them anyway).
+- Messages from the server itself and channels outside the list.
+- Messages whose text without the pictures is larger than 8 KB, pictures larger than 512 KB, and
+  messages larger than 1 MB in all. With `record_images = false`, every message larger than 8 KB
+  (as before this version, which leaves messages with a screenshot out).
+
+**Pictures** (`record_images`, on by default): a message with inline pictures is recorded and
+each picture is stored once per database, however often it was posted. Over plugin data (v1) a
+message is sent only when its complete body, pictures included, is at most 8 KB, as before;
+larger ones reach Mumcord 0.11 and newer over the fast link, the picture fetched separately and
+only by someone who was sent that message. The bot never follows a link and never asks anyone
+for a picture; it keeps what it saw in the chat.
 
 The bot logs no message texts, names or certificate hashes, only counts and errors.
 
@@ -247,6 +265,7 @@ The notice states the real limits of your config:
 | Only days limited | "Messages are kept for 30 days." |
 | Only the count limited | "The newest 5000 messages per channel are kept, without a time limit." |
 | No limit | "Messages are kept without a time limit." |
+| `record_images` on (default) | in addition, after the limits: "Pictures posted in the chat are stored with the messages." |
 | `read_back_days` set | in addition: "People who join can read the last 14 days." |
 
 Unless `backfill = false`, it also says that after downtime the bot asks Mumcord users who share
@@ -275,6 +294,53 @@ The bot answers like a Mumcord client, with Mumcord's rules (mumcord FR-1.60):
 
 Official Mumble clients never ask (they do not know history sync), so they see the bot as an
 ordinary user with a comment.
+
+## Fast link through the relay
+
+Mumcord 0.11 and newer read the history of a bot that offers it over an encrypted peer-to-peer
+connection instead of plugin data (history sync v2): pages of 500 messages, up to 8 MB per
+answer, pictures included, instead of about 3 KB per second. The bot offers it with
+`link = "relay"`, the default, and announces it in its hello (features `hist2` and `p2p`).
+
+**What it needs:** a [mumpeer](https://github.com/Mumcord/mumpeer) relay on the server, announced
+by a peer bot ([peer.md](peer.md)), whose use list allows history (`hist`). Easiest: run the peer
+module in the same bot (`mumbot run` with `modules = ["peer", "history"]`); a separate peer bot
+works as well. The bot needs **no open port and no public address**: both of its links to the
+relay are outgoing, so it works behind any home router or container network. The relay cannot
+read the connection: it is QUIC with mutual TLS, pinned to the certificate the Mumble server
+reports for each side.
+
+**Relay requirements for the operator:**
+
+- The relay must list the use `history` in its status (mumpeer requirement MP-1). mumpeer up to
+  0.3.2 does not know it yet; until it does, the bot announces no history use and Mumcord keeps
+  using plugin data with the bot. Nothing breaks, it is only slow.
+- When the relay allows only registered users (`registered_only`, the default) or certain groups
+  (`allowed_groups`), the history bot must be registered, or a member of such a group, like
+  every user. Register it once (for example with Mumcord or the official client logged in with
+  the bot's certificate, or `mumbot-tester register`).
+- A pair between a person and the history bot counts against that person's
+  `max_pairs_per_cert`, not against the bot.
+
+**How a connection comes about:** the person's Mumcord sends an offer through the Mumble server.
+The bot accepts it only when that person has a certificate, said in their hello that they speak
+history sync v2, currently receives a recorded channel and has no other attempt running, when one
+of the `max_requesters` slots (default 8) is free, and when a relay that allows history is
+announced. Otherwise it declines and Mumcord uses plugin data, after at most 5 seconds. The bot
+never starts a connection and never sends anything to an address someone names.
+
+**What it serves:** exactly what plugin data would serve the same person at that moment (the
+rules of [Who gets the history](#who-gets-the-history) and [Locked channels](#locked-channels)
+apply to every single request), down to the same floor. Messages the bot got by backfill are
+marked as passed on. A picture is sent only to someone who was sent the message with it, in that
+channel, for an hour after its last use, and only while they still receive the channel. Limits
+per person: 4 open requests, 5 requests per second (burst 20), a request without progress for
+30 seconds is closed, a connection without requests for 60 seconds as well. Connections end when
+the person leaves the server, when the bot reconnects and when it stops.
+
+`link = "off"` turns the fast link off: the bot then announces neither `hist2` nor `p2p` and
+answers over plugin data only. Direct connections without a relay (`"direct"`, `"both"`) need an
+addition to Mumcord's connection library first and are not available yet.
 
 ### Locked channels
 
@@ -328,6 +394,11 @@ Mumcord itself keeps deleted history deleted: after "Clear history" a Mumcord cl
 for messages after the clear and drops anything older, so the bot's copy cannot bring cleared
 messages back to that person. Mumcord has no message editing or deletion over the network, so
 there are no edits or deletions for the bot to follow.
+
+On the [fast link](#fast-link-through-the-relay) the same proof is asked for the reference list.
+Because the messages and pictures are then fetched with separate requests, a valid proof is
+remembered for that person and channel for 60 seconds and ends when they leave the channel;
+without a fresh proof those requests are refused as locked.
 
 ## Where the database lives
 

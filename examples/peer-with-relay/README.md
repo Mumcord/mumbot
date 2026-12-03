@@ -84,6 +84,29 @@ The same bot user can also post webhook messages: both modules then share one Mu
    relay's network namespace, so publish `127.0.0.1:8080:8080` on the `mumpeer` service.
 3. `docker compose up -d mumbot`; the logs show `bot connected` with `modules=[Peer, Webhook]`.
 
+## Add the history module
+
+The same bot can record the chat and serve it to Mumcord 0.11 and newer over the relay
+([docs/history.md](../../docs/history.md#fast-link-through-the-relay)): the history module then
+gets the relay and its pair tokens from the peer module inside the bot and needs no port of its
+own.
+
+1. Add to `bot.toml`:
+   ```toml
+   [modules]
+   enabled = ["peer", "history"]
+
+   [history]
+   channels = ["Root"]
+   database = "/data/history.sqlite3"
+   # link = "relay" is the default
+   ```
+2. In `docker-compose.yml`, set the `mumbot` service's command to `["run"]`, then
+   `docker compose up -d mumbot`.
+
+The relay must list the use `history` in its status for Mumcord to use the fast link; a mumpeer
+release without it leaves history on plugin data (slower, nothing breaks).
+
 ## Clean up
 
 ```bash

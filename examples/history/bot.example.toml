@@ -32,3 +32,12 @@ database = "/data/history.sqlite3"
 # After downtime the bot asks Mumcord users who share their history for the messages it missed
 # and stores them with a note of who supplied them (docs/history.md). false = never ask.
 # backfill = true
+# Messages with inline pictures are recorded; each picture is stored once. false = only messages
+# of at most 8 KB in all, as before.
+# record_images = true
+# The fast link for Mumcord 0.11 and newer, through a mumpeer relay on the server that allows
+# history (docs/history.md, "Fast link through the relay"). Needs no open port. "off" = plugin
+# data only.
+# link = "relay"
+# People served over the fast link at the same time.
+# max_requesters = 8

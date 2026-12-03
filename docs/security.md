@@ -13,6 +13,7 @@ What mumbot protects, what it does not (yet), and what an operator has to take c
 | Logs | Request metadata only: no keys, no passwords, no message texts. |
 | Recorded chat | Only the history bot stores messages: channel messages of the listed channels, in an owner-only SQLite file, 7 days by default and for as long as the operator configures, up to unlimited ([history.md](history.md)). Never private messages or voice. Locked channels are shared only with people inside them, after a password proof when the bot holds channel passwords ([history.md](history.md#locked-channels)). |
 | Second-hand chat | After downtime the history bot asks Mumcord users for the messages it missed (`backfill`, on by default). These messages are unsigned and second-hand: a modified client can answer with invented ones, and the bot serves them on. Only the time the bot was offline is accepted, and every such message keeps the name and certificate hash of who supplied it, so it can be traced and deleted ([history.md](history.md#filling-gaps-after-downtime)). `backfill = false` switches the asking off. |
+| History fast link | With `link = "relay"` (default) the history bot serves Mumcord 0.11 and newer through a mumpeer relay. It opens no port: both links to the relay are outgoing, it never starts a connection and never sends anything to an address a requester names, so it cannot be used to aim traffic at others. The connection is QUIC with mutual TLS pinned to the certificates the Mumble server reports, so the relay cannot read it, and only a logged-in person with a certificate who receives a recorded channel is answered. Every request gets exactly what plugin data would give that person. Bounded: `max_requesters` people (default 8), 4 requests and 5 per second (burst 20) each, 1 MB frames checked before decoding, 8 MB per answer, idle requests and connections closed. `link = "off"` turns it off ([history.md](history.md#fast-link-through-the-relay)). |
 | Docker | Non-root user (uid 10001); the examples add a read-only root filesystem, no capabilities and `no-new-privileges`. |
 
 ## API keys
@@ -67,6 +68,15 @@ rules as above) and its own `[[music.keys]]`, so a webhook key cannot play audio
   formatting, and only `http`/`https` links become links ([http-api.md](http-api.md#message-format)).
   A caller cannot inject HTML, scripts or remote images into the chat.
 - Error answers carry a short reason only, never a channel list.
+
+## The history archive
+
+The history database is the archive of your community: with a long retention it holds months or
+years of chat, and with `record_images` (on by default) the pictures people posted. It is created
+readable only by the bot's user; put it into your backup and access rules like any other personal
+data, and say in your community how long you keep it (the bot's comment states it). The bot logs
+counts, sizes and errors only, never message texts, names, certificate hashes or addresses.
+Messages that came by backfill stay second-hand and are marked so when the bot passes them on.
 
 ## The bot's client certificate (its identity)
 
