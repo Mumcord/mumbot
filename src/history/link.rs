@@ -683,6 +683,7 @@ async fn write_frame(send: &mut SendStream, document: &[u8]) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::atomic::AtomicU16;
 
     use mumcord_p2p::SessionId;
 
@@ -710,16 +711,29 @@ mod tests {
         }
     }
 
-    /// A port nobody holds right now.
+    /// A port nobody holds right now, below the operating systems' random-port ranges: Windows
+    /// hands out random ports in order, so a port probed there goes to the next socket the test
+    /// opens (the trap, the bot's own client side). Tests run in parallel, so each call moves on;
+    /// the process id spreads separate runs.
     fn free_port() -> u16 {
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .and_then(|s| s.local_addr())
-            .expect("free port")
-            .port()
+        const FIRST: u16 = 20_000;
+        const SPAN: u16 = 10_000;
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        let start = (std::process::id() % u32::from(SPAN)) as u16;
+        for _ in 0..SPAN {
+            let port = FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN;
+            if !in_use(port) {
+                return port;
+            }
+        }
+        panic!("no free UDP port");
     }
 
+    /// Whether either address family of `port` is held. The bot binds one dual-stack socket,
+    /// and Windows still lets an IPv4-only socket bind next to it, so both families are checked.
     fn in_use(port: u16) -> bool {
         UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
+            || UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).is_err()
     }
 
     /// Whether `port` is free within a second: quinn closes a dropped endpoint's socket on its
