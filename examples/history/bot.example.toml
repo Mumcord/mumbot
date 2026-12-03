@@ -35,6 +35,12 @@ database = "/data/history.sqlite3"
 # Messages with inline pictures are recorded; each picture is stored once. false = only messages
 # of at most 8 KB in all, as before.
 # record_images = true
+# Full-text index so Mumcord 0.11.0 and newer can search what they may read (docs/history.md,
+# "Search"). false = no index, searches refused.
+# search = true
+# A message hidden because someone other than its author passed on its deletion is erased after
+# this many days without the author's confirmation (docs/history.md, "Edited and deleted messages").
+# unconfirmed_deletion_days = 30
 # The fast link for Mumcord 0.11 and newer, through a mumpeer relay on the server that allows
 # history (docs/history.md, "Fast link: relay and direct"). Needs no open port. "direct" or
 # "both" also accept direct connections on the UDP ports of [history.direct] below. "off" =

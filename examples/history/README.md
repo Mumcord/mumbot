@@ -64,6 +64,20 @@ Without a relay, a bot on a machine with a public address can accept direct conn
 the UDP ports in the firewall and uncomment the `ports:` lines in `docker-compose.yml`. See
 [docs/history.md](../../docs/history.md#direct-connections).
 
+## Search, edits and missed messages
+
+Nothing to set up; each can be changed in `bot.toml`:
+
+- **Search:** Mumcord 0.11.0 and newer search what the bot recorded, only in what they may read
+  (`search = false` turns it off). [docs/history.md](../../docs/history.md#search)
+- **Edits and deletions:** when a Mumcord 0.11.0 user edits or deletes a message, the bot applies
+  it if it comes from the author's own certificate, and catches up on changes made while it was
+  away (`unconfirmed_deletion_days`).
+  [docs/history.md](../../docs/history.md#edited-and-deleted-messages)
+- **Missed messages:** after downtime the bot asks Mumcord users for the messages it missed and
+  notes who supplied them (`backfill = false` turns it off).
+  [docs/history.md](../../docs/history.md#filling-gaps-after-downtime)
+
 ## Keep it running
 
 - `restart: unless-stopped` brings the bot back after a reboot or a crash; a dropped server
@@ -87,6 +101,7 @@ states the limits you chose. Disk usage and how to compact the database:
 [docs/history.md](../../docs/history.md#disk-usage). Mumcord 0.11.0 and newer load messages
 older than 7 days from the bot; older versions keep getting the last 7 days.
 
-`docker compose stop` ends the bot cleanly within a few seconds.
+`docker compose stop` ends the bot cleanly: it exits within 5 seconds, well inside Docker's
+default grace period of 10 seconds, so no `stop_grace_period` is needed.
 
 Every config key: [docs/configuration.md](../../docs/configuration.md).

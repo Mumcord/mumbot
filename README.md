@@ -35,11 +35,35 @@ same in the official Mumble client and in [Mumcord](https://github.com/Mumcord/m
 | --- | --- | --- | --- |
 | **`webhook`** | Monitoring, CI or any script sends one HTTP request with an API key; the bot posts it into a channel. | main + tester | [webhook.md](docs/webhook.md) |
 | **`peer`** | Connects the server to a [mumpeer](https://github.com/Mumcord/mumpeer) relay: announces the relay to Mumcord clients and hands out short-lived relay tokens. | main + tester | [peer.md](docs/peer.md) |
-| **Test bot** (`say`, `expect`, `play`, `script`, …) | A scripted second participant for automated tests: chat, user state, admin steps, checks, voice play/record/level. Exit code 0 = passed. | tester only | [cli.md](docs/cli.md) |
+| **Test bot** (`say`, `expect`, `play`, `script`, …) | A scripted second participant for automated tests: chat, user state, admin steps, checks, voice play/record/level, history test helpers (`msg-edit`, `history-change`, `history-forge`). Exit code 0 = passed. | tester only | [cli.md](docs/cli.md) |
 | **Load test** | Fills a local test server with up to 1000 users, with churn, chat and talkers. | tester, from source | [cli.md](docs/cli.md#load-test) |
 | **`music`** | Plays MP3s (from a media folder, an upload or an allowed URL) as voice into a channel, with a queue, skip, stop and volume over an HTTP API. | main + tester | [music.md](docs/music.md) |
 | **`plugins`** | Stays online and suggests the Mumcord plugins your community uses to every Mumcord client that joins. | main + tester | [plugins.md](docs/plugins.md) |
-| **`history`** | Stays online, records the chat of the channels you choose and hands it to Mumcord clients that were offline (history sync). After its own downtime it asks them for what it missed. | main + tester | [history.md](docs/history.md) |
+| **`history`** | Stays online, records the chat of the channels you choose (pictures included) and hands it to Mumcord clients that were offline (history sync), for as long as you choose. Search, edits and deletions, a fast link over a relay or a direct UDP port, and after its own downtime it asks Mumcord users for what it missed. | main + tester | [history.md](docs/history.md) |
+
+### History bot at a glance
+
+- **Keeps the chat as long as you want:** 7 days and 5000 messages per channel by default, up to
+  unlimited (`retention_days = 0`, `max_messages_per_channel = 0`). `read_back_days` limits how
+  far back people may read without deleting anything; `max_database_mb` caps the disk use
+  ([How long it is kept](docs/history.md#how-long-it-is-kept), [Disk usage](docs/history.md#disk-usage)).
+- **Pictures:** messages with inline pictures (screenshots) are recorded; each picture is stored
+  once (`record_images`).
+- **Search:** Mumcord 0.11.0 and newer can search what the bot recorded, only within what the
+  person may read (`search`, [Search](docs/history.md#search)).
+- **Edits and deletions:** a change from the author's own certificate is applied; a deleted
+  message is never served again. Changes made while the bot was away are caught up from the
+  Mumcord users on the server ([Edited and deleted messages](docs/history.md#edited-and-deleted-messages)).
+- **Fills its gaps after downtime:** it asks Mumcord users for the messages it missed and notes
+  who supplied them (`backfill`, [Filling gaps after downtime](docs/history.md#filling-gaps-after-downtime)).
+- **Fast link (history sync v2):** Mumcord 0.11 and newer load the history in pages of 500
+  messages over an end-to-end encrypted link, through a mumpeer relay (`link = "relay"`, the
+  default, no open port) or straight to a UDP port of the bot (`link = "direct"` or `"both"`
+  with `[history.direct]`). Older Mumcord versions keep using plugin data
+  ([Fast link](docs/history.md#fast-link-relay-and-direct)).
+- **Clean shutdown:** on `SIGTERM` (`docker stop`, systemd) or Ctrl+C the bot exits within
+  5 seconds and stores until when it received its channels, so the next start asks for exactly
+  the time it was away.
 
 > [!NOTE]
 > What changed in each release is in the [changelog](CHANGELOG.md); the
@@ -62,12 +86,14 @@ flowchart LR
     server --- mumcord["Mumcord clients"]
     server --- mumble["Official Mumble clients"]
     mumcord -. "relayed voice when a direct link fails" .-> relay
+    mumcord -. "history fast link (relay or direct UDP)" .-> history
     tester["mumbot-tester in CI"] -- "scripted steps, exit code" --> testsrv[("Throwaway test server")]
 ```
 
 - The bot is a normal user on the server. Chat goes in as ordinary channel messages; the `peer`,
   `history` and `plugins` modules talk to Mumcord clients with plugin data, which official Mumble
-  clients ignore.
+  clients ignore. Mumcord 0.11 and newer can also load the history over an encrypted fast link,
+  through the relay or straight to a UDP port of the bot.
 - The bot itself never relays voice. mumpeer does that, and only for Mumcord clients that ask for it.
   Only registered users get relay tokens (`[peer] registered_only`, on by default), or only the
   members of `allowed_groups` when you configure them; see [docs/peer.md](docs/peer.md#who-gets-tokens).
@@ -202,7 +228,8 @@ One TOML file (`bot.toml`, in Docker `/config/bot.toml`) with a section per conc
 | `[[token]]` | Channel passwords (optional). |
 | `[peer]` | The mumpeer relay for the peer module. |
 | `[music]`, `[[music.keys]]` | The music module's listener, media folder, URL allowlist, limits and API keys. |
-| `[history]` | Channels to record, retention and database for the history module. |
+| `[history]` | The history module: channels to record, retention (`retention_days`, `max_messages_per_channel`, `read_back_days`, `max_database_mb`), `backfill`, `record_images`, `search`, `unconfirmed_deletion_days`, the fast link (`link`, `max_requesters`) and the database. |
+| `[history.direct]` | The bot's public `addresses` and UDP `ports` for direct fast-link connections (with `link = "direct"` or `"both"`). |
 | `[[plugins.announce]]` | Up to 8 Mumcord plugins the plugins module suggests. |
 | `[voice]` | Voice bitrate (`bitrate`, `--bitrate`, `MUMBOT_VOICE_BITRATE`). |
 
@@ -228,7 +255,7 @@ key, default and variable: [docs/configuration.md](docs/configuration.md); a com
 | [Webhook bot](docs/webhook.md) · [HTTP API](docs/http-api.md) | Endpoints, authentication, message format. |
 | [Peer bot](docs/peer.md) | Announce a mumpeer relay to Mumcord clients. |
 | [Music bot](docs/music.md) | Play MP3s into a channel: endpoints, sources, limits. |
-| [History bot](docs/history.md) | Record channel chat for Mumcord clients that were offline. |
+| [History bot](docs/history.md) | Record channel chat for Mumcord clients that were offline: retention, disk usage, search, edits and deletions, backfill, relay and direct fast link. |
 | [Plugins bot](docs/plugins.md) | Suggest your community's Mumcord plugins to everyone who joins. |
 | [CLI](docs/cli.md) | Every command and flag, test-bot scripts, voice checks, load test. |
 | [Security](docs/security.md) | API keys, the client certificate, TLS, server certificate checking. |
@@ -270,6 +297,13 @@ key, default and variable: [docs/configuration.md](docs/configuration.md); a com
 - After downtime it asks Mumcord users who share their history for the messages it missed and
   stores them with a note of who supplied them. These are second-hand and unsigned; switch it
   off with `backfill = false` ([details](docs/history.md#filling-gaps-after-downtime)).
+- Every request, search included, gets only what that person may read: their channels, locked
+  channels only with the password proof, `read_back_days`. Search queries are never logged.
+- Only the author's own certificate can edit or delete a message. A deletion passed on by someone
+  else only hides the message until the author confirms it or `unconfirmed_deletion_days` pass.
+- The fast link is end-to-end encrypted and pinned to the certificates the server reports. In
+  direct mode the bot binds a port only after an accepted offer, announces only the configured
+  addresses, never asks a router for a port mapping, and only the asking person can connect.
 - Set `server.server_cert_sha256`: it hands out recorded chat, and with the pin it refuses any
   other server.
 - The SQLite file is readable only by the bot's user; chat texts never go into logs.
