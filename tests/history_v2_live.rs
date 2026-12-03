@@ -570,6 +570,21 @@ async fn history_and_pictures_come_through_the_relay() {
         matches!(answers.as_slice(), [Answer::Deny { .. }]),
         "{answers:?}"
     );
+    // search: run on the bot's own read-only connection, answered on the same stream.
+    let answers = ask(
+        &connection,
+        &Request::Search {
+            channel: 0,
+            query: "screenshot".to_owned(),
+            before: None,
+            limit: 50,
+        },
+    )
+    .await;
+    let [Answer::Hits { more: false, hits }] = answers.as_slice() else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(hits.iter().map(|h| h.m).collect::<Vec<_>>(), [expected[2]]);
     run.no_slow_path_traffic();
     link.close();
 }

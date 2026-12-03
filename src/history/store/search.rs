@@ -3,13 +3,17 @@
 //! the message and dropped with it by triggers. The index is contentless: it holds no copy of
 //! the text, so a deleted message leaves nothing readable behind in it. Rows stored before schema version 4 are indexed
 //! in the background, newest first, below the marker in `search_fill`.
+//!
+//! Searches run on a [`Searcher`]: a read-only connection of their own, so a long search never
+//! holds up recording and answering on the store's connection (write-ahead log: readers and
+//! the writer do not wait for each other).
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
-use super::Store;
+use super::{Source, Store};
 use crate::history::hash::{REF_KEY_LEN, plain_text};
 
 /// SQLite virtual machine steps between two looks at the clock of a running search.
@@ -113,6 +117,31 @@ impl Store {
         Ok(rows.len())
     }
 
+    /// A read-only connection to this store's database for searches.
+    pub fn searcher(&self) -> Result<Searcher> {
+        let conn = match &self.source {
+            Source::File(path) => Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+            Source::Memory(uri) => Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+        };
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Searcher { conn })
+    }
+}
+
+/// A read-only connection for searches ([`Store::searcher`]).
+pub struct Searcher {
+    conn: Connection,
+}
+
+impl Searcher {
     /// The messages of `channel` sent in `[from, to)` whose plain text contains every term
     /// (case folded by the index), newest first: at most `limit`, and whether more exist.
     /// Gives up with `Ok(None)` after `timeout` (FR-7.55).

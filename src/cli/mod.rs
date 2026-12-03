@@ -131,7 +131,7 @@ async fn run(session: &mut Session, command: Command) -> Result<()> {
         Command::Admin(command) => admin::run(&session.bot, command).await,
         Command::Expect(expect) => expect::run(&session.bot, expect).await,
         Command::Voice(command) => voice::run(session, command).await,
-        Command::History(command) => history::run(&session.bot, command),
+        Command::History(command) => history::run(&session.bot, command).await,
         Command::Sleep { seconds } => {
             tokio::time::sleep(secs(seconds)?).await;
             Ok(())

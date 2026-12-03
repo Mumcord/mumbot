@@ -76,6 +76,13 @@ pub(super) struct Backfill {
     pass: Pass,
 }
 
+impl Backfill {
+    /// The recorded channels the bot receives live.
+    pub(super) fn live_channels(&self) -> impl Iterator<Item = u32> + '_ {
+        self.live.keys().copied()
+    }
+}
+
 struct Live {
     key: String,
     gap: Option<Gap>,
@@ -295,6 +302,7 @@ impl Core {
         for channel in live {
             if !self.backfill.live.contains_key(&channel) {
                 self.channel_live(channel, now);
+                self.catch_up_channel(channel, now);
             }
         }
     }

@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::search::SearchJob;
 use super::{Core, MAX_BODY, SKEW_MS, channel_locked, content};
 use crate::history::hash::content_hash;
 use crate::history::images::{self, hex};
@@ -42,7 +43,7 @@ const GRANT_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_GRANTS: usize = 10_000;
 
 /// The answer to one request over the fast link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum FastReply {
     Refs {
         more: bool,
@@ -56,6 +57,8 @@ pub enum FastReply {
     /// The requester has to prove a password on the same stream first.
     Challenge(Nonce),
     Deny(DenyReason),
+    /// A search to run outside the core; its answer is one frame.
+    Search(SearchJob),
 }
 
 /// A `list` for a locked channel waiting for the password proof on its stream.
@@ -220,14 +223,17 @@ impl Core {
                 if !allowed {
                     return FastReply::Deny(DenyReason::Rate);
                 }
-                FastReply::Answer(self.serve_search(
+                match self.prepare_search(
                     requester,
                     *channel,
                     query,
                     *before,
                     (*limit, MAX_HITS),
                     now,
-                ))
+                ) {
+                    Ok(job) => FastReply::Search(job),
+                    Err(answer) => FastReply::Answer(answer),
+                }
             }
             Request::Changes {
                 channel,

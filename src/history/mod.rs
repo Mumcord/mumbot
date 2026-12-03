@@ -33,7 +33,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub use config::HistoryConfig;
 
-use self::core::{Core, recorded_channels, unresolved};
+use self::core::{Core, SlowSearch, recorded_channels, unresolved};
 use self::link::{Fast, PEER_DATA_ID, SIGNAL_ID};
 use self::store::Store;
 use crate::Bot;
@@ -207,7 +207,12 @@ pub async fn run<L: HistoryLink>(
                     if matches!(event, Event::Disconnected(_)) {
                         synced = false;
                     }
-                    blocking(&core, move |core| core.on_event(event, now_millis())).await?;
+                    let searches = blocking(&core, move |core| {
+                        core.on_event(event, now_millis());
+                        core.take_searches()
+                    })
+                    .await?;
+                    run_searches(&core, searches);
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     // Missed joins and moves would hide who may ask; take the current state.
@@ -286,6 +291,25 @@ pub async fn run<L: HistoryLink>(
                 }
             }
         }
+    }
+}
+
+/// Runs searches of the slow carrier beside the loop on the search connection, so recording
+/// never waits for them, and hands each answer back to the core to send.
+fn run_searches(core: &Arc<Mutex<Core>>, searches: Vec<SlowSearch>) {
+    for SlowSearch { requester, id, job } in searches {
+        let core = Arc::clone(core);
+        tokio::spawn(async move {
+            let Ok(answer) = tokio::task::spawn_blocking(move || job.run()).await else {
+                tracing::warn!("history: a search failed");
+                return;
+            };
+            if let Err(error) =
+                blocking(&core, move |core| core.slow_answer(requester, id, answer)).await
+            {
+                tracing::warn!(%error, "history: sending search hits failed");
+            }
+        });
     }
 }
 

@@ -25,6 +25,7 @@
 //! async runtime.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 
@@ -33,21 +34,23 @@ use super::hash::{Content, content_hash};
 use super::images;
 use super::msgedit;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
-use super::store::{Record, Store};
+use super::store::{Record, Searcher, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
 use crate::checks::resolve_channel;
 use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
 
 mod backfill;
+mod catchup;
 mod changes;
 mod fast;
 mod search;
 mod slow;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
+pub use catchup::{CHANGES_EVERY_MS, MAX_PAGES as MAX_CHANGE_PAGES, OWN_ID_BIT};
 pub use fast::{FastReply, HIST2_FEATURE};
-pub use search::{QueryError, excerpt, terms};
+pub use search::{QueryError, SearchJob, SlowSearch, excerpt, terms};
 pub use slow::DATA_ID as DATA_ID2;
 
 /// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
@@ -190,6 +193,10 @@ pub struct Core {
     /// The channel passwords (access tokens) the bot logs in with.
     tokens: Vec<String>,
     store: Store,
+    /// The read-only connection searches run on, outside the core ([`SearchJob`]).
+    searcher: Option<Arc<Mutex<Searcher>>>,
+    /// Searches of the slow carrier waiting to be run ([`Core::take_searches`]).
+    searches: Vec<SlowSearch>,
     /// Channels and users as the events describe them.
     state: ServerState,
     peers: HashMap<u32, Peer>,
@@ -209,6 +216,8 @@ pub struct Core {
     slow: slow::Slow,
     /// Change notices (Mumcord spec 21).
     notices: changes::Notices,
+    /// Reading other holders' change lists (MB-21.8).
+    catchup: catchup::Catchup,
     /// When the next background step of the search index fill is due, and whether it is
     /// complete (FR-7.53).
     fill_at: i64,
@@ -220,10 +229,17 @@ impl Core {
         if let Err(error) = store.set_search(config.search) {
             tracing::warn!(%error, "history: setting up the search index failed");
         }
+        let searcher = store
+            .searcher()
+            .inspect_err(|error| tracing::warn!(%error, "history: opening the search failed"))
+            .ok()
+            .map(|searcher| Arc::new(Mutex::new(searcher)));
         Self {
             config,
             tokens,
             store,
+            searcher,
+            searches: Vec::new(),
             state: ServerState::default(),
             peers: HashMap::new(),
             serves: Vec::new(),
@@ -236,6 +252,7 @@ impl Core {
             fast: fast::Serving::default(),
             slow: slow::Slow::default(),
             notices: changes::Notices::default(),
+            catchup: catchup::Catchup::default(),
             fill_at: now,
             fill_done: false,
         }
@@ -306,10 +323,14 @@ impl Core {
                 }
             }
             Event::PluginData(data) if data.data_id == HELLO_ID => {
-                if let Some(peer) = data.sender.and_then(|s| self.peers.get_mut(&s)) {
+                let Some(sender) = data.sender else {
+                    return;
+                };
+                if let Some(peer) = self.peers.get_mut(&sender) {
                     peer.hist2 = hello_lists(&data.data, HIST2_FEATURE);
                     peer.fast_capable = peer.hist2 && hello_lists(&data.data, P2P_FEATURE);
                 }
+                self.catch_up_holder(sender, now);
             }
             // Sessions are only valid per connection; the next login describes everyone again.
             Event::Disconnected(_) => {
@@ -324,6 +345,8 @@ impl Core {
                 self.fast = fast::Serving::default();
                 self.slow = slow::Slow::default();
                 self.notices = changes::Notices::default();
+                self.catchup = catchup::Catchup::default();
+                self.searches.clear();
             }
             _ => {}
         }
@@ -377,6 +400,8 @@ impl Core {
         self.fast.left(session);
         self.slow.left(session);
         self.notices.left(session);
+        self.catchup.left(session);
+        self.searches.retain(|search| search.requester != session);
         self.holder_left(session, now);
     }
 
@@ -472,6 +497,7 @@ impl Core {
         self.fast.expire(now);
         self.fill_search(now);
         self.backfill_tick(now);
+        self.catch_up_tick(now);
     }
 
     /// Packets due now, paced below the server's limit, as (receivers, data).
