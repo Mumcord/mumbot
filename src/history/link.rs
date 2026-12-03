@@ -682,7 +682,7 @@ async fn write_frame(send: &mut SendStream, document: &[u8]) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::AtomicU16;
 
     use mumcord_p2p::SessionId;
@@ -729,11 +729,21 @@ mod tests {
         panic!("no free UDP port");
     }
 
-    /// Whether either address family of `port` is held. The bot binds one dual-stack socket,
-    /// and Windows still lets an IPv4-only socket bind next to it, so both families are checked.
+    /// Whether the bot could not bind `port` now: tries the socket the bot binds, one dual-stack
+    /// IPv6 socket on the wildcard address. Windows lets an IPv4-only or an IPv6-only socket
+    /// bind next to a dual-stack one on the same port, so only the same kind of socket sees it.
     fn in_use(port: u16) -> bool {
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
-            || UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).is_err()
+        use socket2::{Domain, Socket, Type};
+        let dual_stack = Socket::new(Domain::IPV6, Type::DGRAM, None).and_then(|socket| {
+            socket.set_only_v6(false)?;
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
+        });
+        match dual_stack {
+            Ok(()) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => true,
+            // No IPv6 on this machine: the bot binds IPv4 only, and so does the check.
+            Err(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err(),
+        }
     }
 
     /// Whether `port` is free within a second: quinn closes a dropped endpoint's socket on its

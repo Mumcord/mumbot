@@ -59,6 +59,8 @@ tester = ["dep:hound"]
 
 [dev-dependencies]
 bytes = "1"
+# The direct fast link's tests bind the same dual-stack socket the bot binds.
+socket2 = "0.6"
 tempfile = "3"
 
 [[example]]
