@@ -357,9 +357,12 @@ impl HistoryLink for Arc<BotApi> {
     }
 
     async fn alive(&self) -> bool {
-        // The lock is released before the wait: the answer may take a while.
+        // The lock is released before the wait: the answer may take a while. A flush is
+        // confirmed by a ping of its own that the server answers at once; `Handle::ping` can
+        // wait for the next keep-alive ping instead (up to 5 s), too long for a clean shutdown
+        // (spec 07, FR-7.9).
         match self.current_handle().await {
-            Some(handle) => handle.ping().await.is_some(),
+            Some(handle) => handle.flush().await.is_ok(),
             None => false,
         }
     }

@@ -1,4 +1,5 @@
-//! The `[history]` section of the bot's config file (spec 04, FR-4.2; spec 06, FR-6.1).
+//! The `[history]` section of the bot's config file (spec 04, FR-4.2; spec 06, FR-6.1; spec 07,
+//! FR-7.1 to FR-7.5).
 
 use std::path::PathBuf;
 
@@ -7,10 +8,16 @@ use serde::Deserialize;
 
 use crate::webhook::ChannelRef;
 
-/// History sync never reaches further back (mumcord FR-1.60).
-pub const MAX_RETENTION_DAYS: u32 = 7;
+const DEFAULT_RETENTION_DAYS: u32 = 7;
+/// Longest limited retention and read-back limit: 100 years.
+const MAX_DAYS: u32 = 36_500;
 const DEFAULT_MAX_MESSAGES: u32 = 5000;
-const MAX_MAX_MESSAGES: u32 = 100_000;
+const MAX_MAX_MESSAGES: u32 = 100_000_000;
+/// Smallest size cap: below it an empty database with its indexes would already be near the cap.
+const MIN_DATABASE_MB: u32 = 16;
+/// In every limit of this section `0` switches the limit off.
+const UNLIMITED: u32 = 0;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// The `channels` entry that stands for every channel.
 pub const ALL_CHANNELS: &str = "*";
 
@@ -22,10 +29,19 @@ pub struct HistoryConfig {
     /// Channels never recorded; wins over `channels`.
     #[serde(default)]
     pub exclude: Vec<ChannelRef>,
+    /// Days a message is kept; `0` keeps messages without a time limit.
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
+    /// Newest messages kept per channel; `0` keeps any number.
     #[serde(default = "default_max_messages")]
     pub max_messages_per_channel: u32,
+    /// How many days back a requester may read, the same for everyone; `0` means everything
+    /// the bot keeps. A limit on reading, not on keeping.
+    #[serde(default)]
+    pub read_back_days: u32,
+    /// Size cap of the database in MiB; `0` means no cap.
+    #[serde(default)]
+    pub max_database_mb: u32,
     /// SQLite file; defaults to `history.sqlite3` in the bot's data directory.
     #[serde(default)]
     pub database: Option<PathBuf>,
@@ -40,7 +56,7 @@ fn default_backfill() -> bool {
 }
 
 fn default_retention_days() -> u32 {
-    MAX_RETENTION_DAYS
+    DEFAULT_RETENTION_DAYS
 }
 
 fn default_max_messages() -> u32 {
@@ -62,16 +78,45 @@ impl HistoryConfig {
                 bail!("[history] has an empty channel name");
             }
         }
-        if !(1..=MAX_RETENTION_DAYS).contains(&self.retention_days) {
+        if self.retention_days > MAX_DAYS {
+            bail!("[history] retention_days must be 0 (unlimited) or 1 to {MAX_DAYS}");
+        }
+        if self.max_messages_per_channel > MAX_MAX_MESSAGES {
             bail!(
-                "[history] retention_days must be 1 to {MAX_RETENTION_DAYS}: history sync never \
-                 asks for older messages"
+                "[history] max_messages_per_channel must be 0 (unlimited) or 1 to \
+                 {MAX_MAX_MESSAGES}"
             );
         }
-        if !(1..=MAX_MAX_MESSAGES).contains(&self.max_messages_per_channel) {
-            bail!("[history] max_messages_per_channel must be 1 to {MAX_MAX_MESSAGES}");
+        if self.read_back_days > MAX_DAYS {
+            bail!("[history] read_back_days must be 0 (everything kept) or 1 to {MAX_DAYS}");
+        }
+        if self.max_database_mb != UNLIMITED && self.max_database_mb < MIN_DATABASE_MB {
+            bail!("[history] max_database_mb must be 0 (no cap) or at least {MIN_DATABASE_MB}");
         }
         Ok(())
+    }
+
+    /// How long a message is kept, in milliseconds; `None` without a time limit.
+    pub fn retention_ms(&self) -> Option<i64> {
+        days_ms(self.retention_days)
+    }
+
+    /// How many messages a channel keeps; `None` without a limit.
+    pub fn max_messages(&self) -> Option<u32> {
+        (self.max_messages_per_channel != UNLIMITED).then_some(self.max_messages_per_channel)
+    }
+
+    /// The oldest send time the bot gives anyone at `now` (FR-7.3): the read-back limit when
+    /// set, else the retention when limited, else `None`.
+    pub fn floor(&self, now: i64) -> Option<i64> {
+        days_ms(self.read_back_days)
+            .or_else(|| self.retention_ms())
+            .map(|reach| now - reach)
+    }
+
+    /// The size cap of the database in bytes; `None` without a cap.
+    pub fn max_database_bytes(&self) -> Option<u64> {
+        (self.max_database_mb != UNLIMITED).then(|| u64::from(self.max_database_mb) * 1024 * 1024)
     }
 
     /// Whether `channels` holds the `"*"` entry.
@@ -92,6 +137,11 @@ impl HistoryConfig {
     }
 }
 
+/// `days` in milliseconds; `None` for the `0` that switches a limit off.
+fn days_ms(days: u32) -> Option<i64> {
+    (days != UNLIMITED).then(|| i64::from(days) * DAY_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +157,8 @@ mod tests {
         let config = parse(r#"channels = ["Lobby", 2]"#).expect("minimal");
         assert_eq!(config.retention_days, 7);
         assert_eq!(config.max_messages_per_channel, 5000);
+        assert_eq!(config.read_back_days, 0);
+        assert_eq!(config.max_database_mb, 0);
         assert!(!config.records_all());
         assert!(config.backfill, "backfill is on unless switched off");
         let off = parse("channels = [\"Lobby\"]\nbackfill = false").expect("off");
@@ -120,16 +172,72 @@ mod tests {
             "channels = []",
             r#"channels = [""]"#,
             r#"channels = ["Lobby"]
-               retention_days = 8"#,
+               retention_days = 36501"#,
             r#"channels = ["Lobby"]
-               retention_days = 0"#,
+               retention_days = -1"#,
             r#"channels = ["Lobby"]
-               max_messages_per_channel = 0"#,
+               retention_days = "forever""#,
+            r#"channels = ["Lobby"]
+               max_messages_per_channel = 100000001"#,
+            r#"channels = ["Lobby"]
+               read_back_days = 36501"#,
+            r#"channels = ["Lobby"]
+               max_database_mb = 15"#,
+            r#"channels = ["Lobby"]
+               max_database_mb = 1"#,
             r#"channels = ["Lobby"]
                typo = 1"#,
             "retention_days = 3",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn with(extra: &str) -> HistoryConfig {
+        parse(&format!("channels = [\"Lobby\"]\n{extra}")).expect(extra)
+    }
+
+    #[test]
+    fn zero_switches_a_limit_off_and_the_new_ranges_are_accepted() {
+        let unlimited = with("retention_days = 0\nmax_messages_per_channel = 0");
+        assert_eq!(unlimited.retention_ms(), None);
+        assert_eq!(unlimited.max_messages(), None);
+        assert_eq!(unlimited.max_database_bytes(), None);
+        let largest = with(
+            "retention_days = 36500\nmax_messages_per_channel = 100000000\n\
+             read_back_days = 36500\nmax_database_mb = 16",
+        );
+        assert_eq!(largest.retention_ms(), Some(36_500 * DAY_MS));
+        assert_eq!(largest.max_messages(), Some(100_000_000));
+        assert_eq!(largest.max_database_bytes(), Some(16 * 1024 * 1024));
+        let defaults = with("");
+        assert_eq!(defaults.retention_ms(), Some(7 * DAY_MS));
+        assert_eq!(defaults.max_messages(), Some(5000));
+        assert_eq!(with("max_database_mb = 4096").max_database_mb, 4096);
+    }
+
+    #[test]
+    fn the_floor_follows_the_read_back_limit_then_the_retention() {
+        let now = 1_700_000_000_000;
+        for (retention, read_back, floor) in [
+            (7, 0, Some(now - 7 * DAY_MS)),
+            (0, 0, None),
+            (0, 14, Some(now - 14 * DAY_MS)),
+            (30, 14, Some(now - 14 * DAY_MS)),
+            (30, 0, Some(now - 30 * DAY_MS)),
+            // The read-back limit decides alone, also when it is longer than the retention.
+            (7, 30, Some(now - 30 * DAY_MS)),
+        ] {
+            let config = with(&format!(
+                "retention_days = {retention}\nread_back_days = {read_back}"
+            ));
+            assert_eq!(config.floor(now), floor, "{retention} / {read_back}");
+            // The count limit and the size cap never move the floor.
+            let other = with(&format!(
+                "retention_days = {retention}\nread_back_days = {read_back}\n\
+                 max_messages_per_channel = 0\nmax_database_mb = 16"
+            ));
+            assert_eq!(other.floor(now), floor);
         }
     }
 }

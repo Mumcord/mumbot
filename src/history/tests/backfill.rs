@@ -822,3 +822,32 @@ fn the_notice_says_that_the_bot_asks_for_missed_messages() {
     cfg.backfill = false;
     assert!(!notice(&cfg, &["Lobby"]).contains(sentence));
 }
+
+#[test]
+fn unlimited_retention_keeps_the_seven_day_reach_and_fills_gaps() {
+    let unlimited = || {
+        let mut cfg = config(&["Lobby", "Raid"], &[]);
+        cfg.retention_days = 0;
+        cfg.max_messages_per_channel = 0;
+        cfg
+    };
+    // A gap is filled, and what the bot already has is recognised without a count limit.
+    let mut pair = Pair::new(unlimited());
+    pair.bot_records(START + 1_000, "one");
+    pair.holder_records(START + 1_040, "one");
+    pair.bot_leaves(LEFT);
+    pair.holder_records(LEFT + 600_000, "two");
+    pair.bot_returns(BACK);
+    pair.run(30_000);
+    assert_eq!(bodies(&pair.bot, "Lobby"), ["one", "two"]);
+
+    // Away for 10 days: the gap still starts 7 days back (FR-7.8).
+    let mut pair = Pair::new(unlimited());
+    pair.bot_leaves(LEFT);
+    let back = LEFT + 10 * DAY;
+    pair.bot_returns(back);
+    assert_eq!(
+        gap_of(&pair.bot, "Lobby").map(|g| (g.from, g.to)),
+        Some((back - MAX_AGE_MS, back))
+    );
+}

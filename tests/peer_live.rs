@@ -698,6 +698,8 @@ async fn the_history_module_does_not_keep_the_announcement_from_clients() {
         exclude: Vec::new(),
         retention_days: 7,
         max_messages_per_channel: 100,
+        read_back_days: 0,
+        max_database_mb: 0,
         database: Some(dir.path().join("history.sqlite3")),
         backfill: true,
     });

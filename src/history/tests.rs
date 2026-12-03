@@ -42,6 +42,8 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
             .collect(),
         retention_days: 7,
         max_messages_per_channel: 5000,
+        read_back_days: 0,
+        max_database_mb: 0,
         database: None,
         backfill: true,
     }
@@ -199,9 +201,13 @@ struct Holder {
 
 impl Holder {
     fn new() -> Self {
+        Self::with(config(&["Lobby", "Raid"], &[]))
+    }
+
+    fn with(config: HistoryConfig) -> Self {
         let mut holder = Self {
             core: Core::new(
-                config(&["Lobby", "Raid"], &[]),
+                config,
                 Vec::new(),
                 Store::in_memory().expect("store"),
                 START,
@@ -579,6 +585,60 @@ fn the_notice_names_channels_retention_and_what_is_never_recorded() {
     assert!(notice(&all, &[]).contains("1 day "));
 }
 
+#[test]
+fn the_notice_states_the_real_limits() {
+    let text = |retention: u32, max: u32, read_back: u32| {
+        let mut cfg = config(&["Lobby"], &[]);
+        cfg.retention_days = retention;
+        cfg.max_messages_per_channel = max;
+        cfg.read_back_days = read_back;
+        cfg.backfill = false;
+        notice(&cfg, &["Lobby"])
+    };
+    let framed = |limits: &str| {
+        format!(
+            "<b>History bot</b><br>This bot records the chat of Lobby, so Mumcord users can \
+             load messages from before they joined (history sync). {limits} Private messages \
+             and voice are never recorded."
+        )
+    };
+    // The text of a bot whose config was not touched stays word for word.
+    assert_eq!(
+        text(7, 5000, 0),
+        framed("Messages are kept for 7 days (at most 5000 per channel).")
+    );
+    assert_eq!(text(30, 0, 0), framed("Messages are kept for 30 days."));
+    assert_eq!(text(1, 0, 0), framed("Messages are kept for 1 day."));
+    assert_eq!(
+        text(0, 20_000, 0),
+        framed("The newest 20000 messages per channel are kept, without a time limit.")
+    );
+    assert_eq!(
+        text(0, 0, 0),
+        framed("Messages are kept without a time limit.")
+    );
+    assert_eq!(
+        text(0, 0, 14),
+        framed(
+            "Messages are kept without a time limit. People who join can read the last 14 days."
+        )
+    );
+    assert_eq!(
+        text(30, 5000, 1),
+        framed(
+            "Messages are kept for 30 days (at most 5000 per channel). People who join can \
+             read the last 1 day."
+        )
+    );
+    let mut with_backfill = config(&["Lobby"], &[]);
+    with_backfill.read_back_days = 14;
+    assert!(notice(&with_backfill, &["Lobby"]).ends_with(
+        "People who join can read the last 14 days. Private messages and voice are never \
+         recorded. After downtime the bot asks Mumcord users who share their history for the \
+         messages it missed in these channels."
+    ));
+}
+
 impl Holder {
     /// Restricts entering `channel` (its own ACL denies Enter), as the server reports it.
     fn lock(&mut self, id: u32) {
@@ -679,9 +739,13 @@ const TOKEN: &str = "s3cret";
 /// A bot with the password of the locked Raid, one message there, and Carol (with a
 /// certificate) inside Raid.
 fn token_holder() -> Holder {
+    token_holder_with(config(&["Lobby", "Raid"], &[]))
+}
+
+fn token_holder_with(config: HistoryConfig) -> Holder {
     let mut bot = Holder::new();
     bot.core = Core::new(
-        config(&["Lobby", "Raid"], &[]),
+        config,
         vec![TOKEN.to_owned()],
         Store::in_memory().expect("store"),
         START,
@@ -865,3 +929,5 @@ fn open_channels_need_no_proof_even_with_tokens() {
 }
 
 mod backfill;
+mod retention;
+mod shutdown;

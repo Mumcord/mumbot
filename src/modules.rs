@@ -36,10 +36,23 @@ pub enum Module {
     Plugins,
 }
 
-/// Logs in once and runs the config's enabled modules until the process is stopped or one of
-/// them fails. The config must come from [`WebhookConfig::load`], which validated it for them.
-/// `music_voice` is the music module's resolved voice settings.
+/// Logs in once and runs the config's enabled modules until one of them fails. The config must
+/// come from [`WebhookConfig::load`], which validated it for them. `music_voice` is the music
+/// module's resolved voice settings.
 pub async fn run(config: Arc<WebhookConfig>, music_voice: VoiceSettings) -> Result<()> {
+    run_until(config, music_voice, pending()).await
+}
+
+/// Like [`run`], and stops cleanly with `Ok` once `shutdown` completes (FR-7.9): the history
+/// module stores its state and closes its database first. The binary passes the process's stop
+/// signals ([`crate::shutdown::requested`]); they are not taken over here, so a program that
+/// embeds the bot keeps its own signal handling.
+pub async fn run_until(
+    config: Arc<WebhookConfig>,
+    music_voice: VoiceSettings,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(shutdown);
     let enabled = &config.modules.enabled;
     let listener = if enabled.contains(&Module::Webhook) {
         if !config.listens_locally() {
@@ -128,7 +141,11 @@ pub async fn run(config: Arc<WebhookConfig>, music_voice: VoiceSettings) -> Resu
     let history_events = api.subscribe();
     let plugins_events = api.subscribe();
     let hello_events = api.subscribe();
-    api.connect().await?;
+    // A stop request during the login ends the bot too.
+    tokio::select! {
+        connected = api.connect() => connected?,
+        () = &mut shutdown => return Ok(()),
+    }
     tracing::info!(name = %config.server.name, modules = ?enabled, "bot connected");
 
     let webhook = async {
@@ -161,9 +178,14 @@ pub async fn run(config: Arc<WebhookConfig>, music_voice: VoiceSettings) -> Resu
     let history = async {
         match history {
             Some((history, store)) => {
-                history::run(history, tokens, store, Arc::clone(&api), history_events).await
+                let api = Arc::clone(&api);
+                history::run(history, tokens, store, api, history_events, shutdown).await
             }
-            None => pending().await,
+            // No other module has anything to store before the exit.
+            None => {
+                shutdown.await;
+                Ok(())
+            }
         }
     };
     let plugins = async {

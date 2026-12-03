@@ -31,9 +31,28 @@ All notable changes to Mumbot are listed here. The format follows
   with the password proof.
 - History module: new key `backfill` in `[history]` (default `true`); `false` keeps the previous
   behaviour: the bot never asks and ignores every answer.
+- History module: the chat can be kept for as long as you choose, up to forever.
+  `retention_days = 0` keeps messages without a time limit (otherwise 1 to 36500 days) and
+  `max_messages_per_channel = 0` keeps any number per channel (otherwise up to 100000000). The
+  defaults stay 7 days and 5000 messages. The bot now hands out messages older than 7 days too:
+  Mumcord 0.11.0 and newer page back through everything the bot keeps, 500 messages at a time;
+  older Mumcord versions keep getting the last 7 days. New key `read_back_days` (default `0` =
+  everything the bot keeps) sets how many days back people may read, the same for everyone,
+  without deleting anything. New key `max_database_mb` (default `0` = no cap) is a safety net
+  for the disk: over the cap the oldest messages of all channels are deleted. The bot's comment
+  states the limits you chose, and `docs/history.md` has a new section "Disk usage".
+  Thanks to @timothysu for the idea (#89)
+- The bot stops cleanly on `SIGTERM` (`docker stop`, systemd) and Ctrl+C: it exits with code 0
+  within 5 seconds instead of being killed. The history module first stores until when it
+  received its channels (so the next start asks for exactly the time it was away) and writes
+  everything into the database file.
 
 ### Changed
 
+- **Upgrade note (history, retention):** nothing changes for a bot whose config is not edited.
+  It keeps 7 days and 5000 messages per channel, and a request that reaches further back (new
+  Mumcord versions ask from the beginning, `from = 0`) is answered with what lies inside the
+  bot's own window.
 - **Upgrade note:** existing history bots start asking Mumcord users for missed messages after
   this update without any config change, and their comment says so. Set `backfill = false` to
   opt out. A bot asks for the first time after its first restart on the new version, because

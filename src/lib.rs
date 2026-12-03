@@ -21,6 +21,7 @@ pub mod peer;
 pub mod plugins;
 #[cfg(feature = "tester")]
 pub mod samples;
+pub mod shutdown;
 #[cfg(feature = "tester")]
 pub mod voice;
 pub mod voice_out;

@@ -263,8 +263,10 @@ key, default and variable: [docs/configuration.md](docs/configuration.md); a com
 
 **History**
 - Records only the channels you list (`[history] channels`), never private messages, never voice.
-- Keeps messages at most 7 days (`retention_days`, 1 to 7) and the newest 5000 per channel
-  (`max_messages_per_channel`); older ones are deleted. Its comment tells everyone what it records.
+- Keeps messages 7 days (`retention_days`) and the newest 5000 per channel
+  (`max_messages_per_channel`) by default; older ones are deleted. Both can be raised up to
+  unlimited (`0`), with `read_back_days` for how far back people may read and `max_database_mb`
+  as a size cap. Its comment tells everyone what it records and for how long.
 - After downtime it asks Mumcord users who share their history for the messages it missed and
   stores them with a note of who supplied them. These are second-hand and unsigned; switch it
   off with `backfill = false` ([details](docs/history.md#filling-gaps-after-downtime)).

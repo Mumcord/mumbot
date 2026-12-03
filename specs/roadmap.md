@@ -15,6 +15,7 @@ Specs: `specs/{nr}-{name}-specification.md` per epic, created with the `/spec` s
 | 4 | History module (#2): records the chat of chosen channels and answers Mumcord's history sync (mumcord FR-1.60) for clients that were offline | Built | `specs/04-history-specification.md` |
 | 5 | Music module (#3): plays MP3s from a media directory, uploads or allowed URLs as voice, with a queue and an HTTP API | In progress | `specs/05-music-specification.md` |
 | 6 | History backfill (#90): after downtime the history module asks Mumcord clients, as a history sync requester, for the messages it missed and stores them with their origin | Built | `specs/06-history-backfill-specification.md` |
+| 7 | History v2 holder (#89): retention up to unlimited with a read-back limit, a peer-to-peer endpoint (relay or direct) that serves Mumcord's history sync v2, pictures, search, and the change log with tombstones | Specified (draft for review) | `specs/07-history-v2-specification.md` |
 
 ## Candidate epics (not specified yet)
 
