@@ -15,8 +15,10 @@
 pub mod config;
 pub mod core;
 pub mod hash;
+pub mod images;
 pub mod proof;
 pub mod store;
+pub mod v2;
 pub mod wire;
 
 use std::sync::{Arc, Mutex, PoisonError};
