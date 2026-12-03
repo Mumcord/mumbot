@@ -512,6 +512,11 @@ async fn serve_stream(
                 false,
             ),
             FastReply::Answer(answer) => (vec![v2::encode_answer(&answer, true)], false),
+            // Searched on its own connection, so the core stays free meanwhile.
+            FastReply::Search(job) => match tokio::task::spawn_blocking(move || job.run()).await {
+                Ok(answer) => (vec![v2::encode_answer(&answer, true)], false),
+                Err(_) => break,
+            },
             FastReply::Deny(why) => (vec![v2::encode_answer(&Answer::Deny { why }, true)], false),
         };
         for document in documents {

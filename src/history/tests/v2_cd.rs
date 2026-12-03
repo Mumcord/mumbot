@@ -15,6 +15,7 @@ impl Holder {
     fn v2(&mut self, who: u32, request: Request) -> Answer {
         match self.core.fast_serve(who, 1, &request, self.now) {
             FastReply::Answer(answer) => answer,
+            FastReply::Search(job) => job.run(),
             FastReply::Deny(why) => Answer::Deny { why },
             FastReply::Refs { more, floor, refs } => Answer::Refs { more, floor, refs },
             FastReply::Messages(messages) => Answer::Msgs { messages },
@@ -117,6 +118,10 @@ impl Holder {
                 }),
                 self.now,
             );
+        }
+        for search in self.core.take_searches() {
+            let answer = search.job.run();
+            self.core.slow_answer(search.requester, search.id, answer);
         }
         let mut assembler = slicing.assembler();
         for _ in 0..1000 {
@@ -877,4 +882,41 @@ fn cursors_of_other_holders_are_kept_per_channel_and_forgotten_unused() {
         .prune_changes(START + 91 * DAY, None, START)
         .expect("prune");
     assert_eq!(store.holder_cursor("aa", "Lobby").expect("read"), None);
+}
+
+#[test]
+fn the_core_only_prepares_a_search_and_runs_none_itself() {
+    let mut bot = zebra_holder(unlimited());
+    let search = Request::Search {
+        channel: LOBBY,
+        query: "zebra".into(),
+        before: None,
+        limit: 50,
+    };
+    assert!(matches!(
+        bot.core.fast_serve(CAROL, 1, &search, bot.now),
+        FastReply::Search(_)
+    ));
+    bot.hello2(CAROL);
+    let slicing = crate::history::slices::Slicing {
+        version: 2,
+        max_document: 64 * 1024,
+    };
+    for packet in slicing.packets(3, &v2::encode_request(&search)) {
+        bot.core.on_event(
+            Event::PluginData(PluginData {
+                sender: Some(CAROL),
+                data_id: "mumcord.history2".to_owned(),
+                data: Bytes::from(packet),
+            }),
+            bot.now,
+        );
+    }
+    let searches = bot.core.take_searches();
+    assert_eq!(searches.len(), 1);
+    assert_eq!((searches[0].requester, searches[0].id), (CAROL, 3));
+    // Meanwhile the core records and answers as usual.
+    let now = bot.now;
+    bot.record(now, ALICE, LOBBY, "recorded during the search");
+    assert_eq!(bot.refs_of(CAROL, LOBBY).len(), 2);
 }

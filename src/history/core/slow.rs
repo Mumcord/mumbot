@@ -9,6 +9,7 @@
 //! refuses everyone else with `locked`.
 
 use super::fast::{FastReply, Listing};
+use super::search::SlowSearch;
 use super::{Core, channel_locked};
 use crate::history::slices::{Assembled, Assembler, Slicing};
 use crate::history::v2::{self, Answer, DenyReason, Request};
@@ -84,6 +85,30 @@ impl Core {
             }
         } else {
             match v2::decode_request(&document) {
+                Ok(Request::Search {
+                    channel,
+                    query,
+                    before,
+                    limit,
+                }) => match self.prepare_search(
+                    sender,
+                    channel,
+                    &query,
+                    before,
+                    (limit, SLOW_HITS),
+                    now,
+                ) {
+                    Ok(job) => {
+                        // Run outside the core; the answer comes through `slow_answer`.
+                        self.searches.push(SlowSearch {
+                            requester: sender,
+                            id,
+                            job,
+                        });
+                        return;
+                    }
+                    Err(answer) => answer,
+                },
                 Ok(request) => self.slow_reply(sender, &request, now),
                 Err(error) => {
                     tracing::debug!(%error, "history: unreadable v2 request");
@@ -96,9 +121,17 @@ impl Core {
                 }
             }
         };
+        self.slow_answer(sender, id, answer);
+    }
+
+    /// Sends `answer` to `requester` under the request id `id`, if it is still here.
+    pub fn slow_answer(&mut self, requester: u32, id: u32, answer: Answer) {
+        if !self.peers.contains_key(&requester) {
+            return;
+        }
         let document = fitted(answer);
         for packet in SLICES.packets(id, &document) {
-            self.outbox.push_data(vec![sender], DATA_ID, packet);
+            self.outbox.push_data(vec![requester], DATA_ID, packet);
         }
     }
 
@@ -107,19 +140,6 @@ impl Core {
             why: DenyReason::UseV1,
         };
         match request {
-            Request::Search {
-                channel,
-                query,
-                before,
-                limit,
-            } => self.serve_search(
-                requester,
-                *channel,
-                query,
-                *before,
-                (*limit, SLOW_HITS),
-                now,
-            ),
             Request::Changes {
                 channel,
                 since,
@@ -157,7 +177,8 @@ impl Core {
                 to_answer(self.fast_get(requester, *channel, refs, now))
             }
             Request::Blob { .. } => use_v1,
-            Request::Proof { .. } | Request::Unsupported => Answer::Deny {
+            // Searches are prepared by the caller and run outside the core.
+            Request::Search { .. } | Request::Proof { .. } | Request::Unsupported => Answer::Deny {
                 why: DenyReason::Unsupported,
             },
         }
@@ -185,6 +206,9 @@ fn to_answer(reply: FastReply) -> Answer {
             why: DenyReason::UseV1,
         },
         FastReply::Challenge(_) => locked(),
+        FastReply::Search(_) => Answer::Deny {
+            why: DenyReason::Unsupported,
+        },
     }
 }
 

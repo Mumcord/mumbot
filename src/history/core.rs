@@ -25,6 +25,7 @@
 //! async runtime.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 
@@ -33,7 +34,7 @@ use super::hash::{Content, content_hash};
 use super::images;
 use super::msgedit;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
-use super::store::{Record, Store};
+use super::store::{Record, Searcher, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
 use crate::checks::resolve_channel;
 use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
@@ -49,7 +50,7 @@ mod slow;
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
 pub use catchup::{CHANGES_EVERY_MS, MAX_PAGES as MAX_CHANGE_PAGES, OWN_ID_BIT};
 pub use fast::{FastReply, HIST2_FEATURE};
-pub use search::{QueryError, excerpt, terms};
+pub use search::{QueryError, SearchJob, SlowSearch, excerpt, terms};
 pub use slow::DATA_ID as DATA_ID2;
 
 /// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
@@ -192,6 +193,10 @@ pub struct Core {
     /// The channel passwords (access tokens) the bot logs in with.
     tokens: Vec<String>,
     store: Store,
+    /// The read-only connection searches run on, outside the core ([`SearchJob`]).
+    searcher: Option<Arc<Mutex<Searcher>>>,
+    /// Searches of the slow carrier waiting to be run ([`Core::take_searches`]).
+    searches: Vec<SlowSearch>,
     /// Channels and users as the events describe them.
     state: ServerState,
     peers: HashMap<u32, Peer>,
@@ -224,10 +229,17 @@ impl Core {
         if let Err(error) = store.set_search(config.search) {
             tracing::warn!(%error, "history: setting up the search index failed");
         }
+        let searcher = store
+            .searcher()
+            .inspect_err(|error| tracing::warn!(%error, "history: opening the search failed"))
+            .ok()
+            .map(|searcher| Arc::new(Mutex::new(searcher)));
         Self {
             config,
             tokens,
             store,
+            searcher,
+            searches: Vec::new(),
             state: ServerState::default(),
             peers: HashMap::new(),
             serves: Vec::new(),
@@ -334,6 +346,7 @@ impl Core {
                 self.slow = slow::Slow::default();
                 self.notices = changes::Notices::default();
                 self.catchup = catchup::Catchup::default();
+                self.searches.clear();
             }
             _ => {}
         }
@@ -388,6 +401,7 @@ impl Core {
         self.slow.left(session);
         self.notices.left(session);
         self.catchup.left(session);
+        self.searches.retain(|search| search.requester != session);
         self.holder_left(session, now);
     }
 

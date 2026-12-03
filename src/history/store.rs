@@ -9,7 +9,8 @@
 //! bodies exactly as received. Each message also stores its v2 reference key.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -21,7 +22,7 @@ mod changes;
 mod search;
 
 pub use changes::{Applied, Change, ChangeKind, LoggedChange, Refusal, Trust};
-pub use search::Found;
+pub use search::{Found, Searcher};
 
 /// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
 /// backfilled messages and the table `channel_state`; version 3 (spec 07) the reference keys,
@@ -106,8 +107,17 @@ pub type Sourced = (i64, Option<(Origin, i64)>);
 
 pub struct Store {
     conn: Connection,
+    /// Where the database is, for further connections ([`Store::searcher`]).
+    source: Source,
     /// Messages are written to the search index ([`Store::set_search`]).
     search: Cell<bool>,
+}
+
+/// Where a store's database is.
+enum Source {
+    File(PathBuf),
+    /// The URI of a shared in-memory database (tests).
+    Memory(String),
 }
 
 impl Store {
@@ -120,15 +130,25 @@ impl Store {
         create_private(path)?;
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open history database {}", path.display()))?;
-        Self::init(conn)
+        Self::init(conn, Source::File(path.to_owned()))
     }
 
-    /// A store that lives in memory (tests).
+    /// A store that lives in memory (tests). It is shared, so a [`Searcher`] sees it too.
     pub fn in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let uri = format!(
+            "file:mumbot-history-{}-{}?mode=memory&cache=shared",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let conn = Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        Self::init(conn, Source::Memory(uri))
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection, source: Source) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
@@ -333,6 +353,7 @@ impl Store {
         }
         Ok(Self {
             conn,
+            source,
             search: Cell::new(true),
         })
     }
@@ -1445,6 +1466,41 @@ mod tests {
     }
 
     #[test]
+    fn a_search_runs_on_its_own_connection_and_never_waits_for_a_write() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open(&dir.path().join("history.sqlite3")).expect("open");
+        store
+            .insert(&record("Lobby", 1000, "first zebra"))
+            .expect("insert");
+        let mut searcher = store.searcher().expect("searcher");
+        let hits = |searcher: &mut Searcher| {
+            searcher
+                .search(
+                    "Lobby",
+                    &["zebra".to_owned()],
+                    (0, i64::MAX),
+                    50,
+                    std::time::Duration::from_secs(2),
+                )
+                .expect("search")
+                .expect("in time")
+                .0
+                .len()
+        };
+        // A write transaction is open on the store: the search does not wait for it.
+        store
+            .conn
+            .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET next_seq = next_seq;")
+            .expect("write");
+        assert_eq!(hits(&mut searcher), 1);
+        store.conn.execute_batch("COMMIT").expect("commit");
+        store
+            .insert(&record("Lobby", 2000, "second zebra"))
+            .expect("insert");
+        assert_eq!(hits(&mut searcher), 2, "it sees what was stored since");
+    }
+
+    #[test]
     fn the_bundled_sqlite_has_fts5_with_the_trigram_tokenizer() {
         let conn = Connection::open_in_memory().expect("db");
         conn.execute_batch(
@@ -1489,8 +1545,10 @@ mod tests {
                 .expect("downgrade");
         }
         let terms = ["zebra".to_owned()];
-        let search = |store: &mut Store| {
+        let search = |store: &Store| {
             store
+                .searcher()
+                .expect("searcher")
                 .search(
                     "Lobby",
                     &terms,
@@ -1503,22 +1561,22 @@ mod tests {
                 .0
                 .len()
         };
-        let mut store = Store::open(&path).expect("migrate");
+        let store = Store::open(&path).expect("migrate");
         let version: i64 = store
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(count(&store, "message"), 3, "every row kept");
-        assert_eq!(search(&mut store), 0, "the index starts empty");
+        assert_eq!(search(&store), 0, "the index starts empty");
         store
             .insert(&record("Lobby", 5000, "new zebra"))
             .expect("insert");
-        assert_eq!(search(&mut store), 1, "new rows are indexed at once");
+        assert_eq!(search(&store), 1, "new rows are indexed at once");
         assert_eq!(store.fill_search_index(2).expect("fill"), 2);
         assert_eq!(store.fill_search_index(2).expect("fill"), 1);
         assert_eq!(store.fill_search_index(2).expect("fill"), 0);
-        assert_eq!(search(&mut store), 3);
+        assert_eq!(search(&store), 3);
         let epoch = store.epoch().expect("epoch");
         drop(store);
         let store = Store::open(&path).expect("reopen");

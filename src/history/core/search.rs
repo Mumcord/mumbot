@@ -3,10 +3,16 @@
 //! finds the same on every holder. The access rules of `list` are applied before anything is
 //! searched, and only the time the requester may read is searched; the query is never logged
 //! or stored.
+//!
+//! The core only checks a request and prepares a [`SearchJob`]; the caller runs it outside the
+//! core's lock on the store's read-only [`Searcher`] connection, so a search of up to
+//! [`SEARCH_TIMEOUT`] never holds up recording or other answers.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::Core;
+use crate::history::store::Searcher;
 use crate::history::v2::{Answer, DenyReason, Hit, MAX_EXCERPT, MAX_QUERY, MessageRef};
 
 /// Most terms of one query.
@@ -23,6 +29,87 @@ pub(super) const FILL_BATCH: u32 = 500;
 pub(super) const FILL_PAUSE_MS: i64 = 250;
 /// Wait after a failed fill step.
 const FILL_RETRY_MS: i64 = 60_000;
+
+/// A checked search, ready to run outside the core ([`SearchJob::run`]).
+pub struct SearchJob {
+    searcher: Arc<Mutex<Searcher>>,
+    key: String,
+    terms: Vec<String>,
+    from: i64,
+    to: i64,
+    limit: u32,
+}
+
+impl std::fmt::Debug for SearchJob {
+    // The terms are the query, which is never logged.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchJob").finish_non_exhaustive()
+    }
+}
+
+/// Two jobs are equal when they search the same; the connection they run on does not count.
+impl PartialEq for SearchJob {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.key, &self.terms, self.from, self.to, self.limit)
+            == (&other.key, &other.terms, other.from, other.to, other.limit)
+    }
+}
+
+impl Eq for SearchJob {}
+
+impl SearchJob {
+    /// Runs the search; blocks, so it belongs off the async runtime. Searches wait for each
+    /// other, never for the core.
+    pub fn run(self) -> Answer {
+        let deny = |why| Answer::Deny { why };
+        let found = self
+            .searcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .search(
+                &self.key,
+                &self.terms,
+                (self.from, self.to),
+                self.limit,
+                SEARCH_TIMEOUT,
+            );
+        let (found, more) = match found {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                tracing::debug!("history: a search took too long");
+                return deny(DenyReason::Busy);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "history: searching failed");
+                return deny(DenyReason::Busy);
+            }
+        };
+        tracing::debug!(hits = found.len(), "history: sending search hits");
+        Answer::Hits {
+            more,
+            hits: found
+                .into_iter()
+                .map(|found| Hit {
+                    m: MessageRef {
+                        k: found.key,
+                        ts: found.sent_at,
+                    },
+                    s: excerpt(&found.text, &self.terms),
+                    n: found.sender_name,
+                    h: found.sender_cert,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A search over the slow carrier: its answer goes to `requester` under the request id `id`.
+#[derive(Debug)]
+pub struct SlowSearch {
+    pub requester: u32,
+    pub id: u32,
+    pub job: SearchJob,
+}
 
 /// Why a query cannot be searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +176,9 @@ pub fn excerpt(text: &str, terms: &[String]) -> String {
 }
 
 impl Core {
-    /// The answer to a `search` of `requester` in `channel`, at most `max_hits` hits.
-    pub(super) fn serve_search(
+    /// Checks a `search` of `requester` in `channel` for at most `max_hits` hits: the job to
+    /// run, or the answer when there is nothing to search.
+    pub(super) fn prepare_search(
         &mut self,
         requester: u32,
         channel: u32,
@@ -98,64 +186,42 @@ impl Core {
         before: Option<i64>,
         (limit, max_hits): (u32, usize),
         now: i64,
-    ) -> Answer {
-        if !self.config.search {
-            return Answer::Deny {
-                why: DenyReason::Unsupported,
-            };
-        }
+    ) -> Result<SearchJob, Answer> {
         let deny = |why| Answer::Deny { why };
+        let Some(searcher) = self.searcher.clone().filter(|_| self.config.search) else {
+            return Err(deny(DenyReason::Unsupported));
+        };
         let Some((key, from, to)) = self.answer_range(requester, channel, 0, i64::MAX, now) else {
-            return deny(self.fast_refusal(requester, channel));
+            return Err(deny(self.fast_refusal(requester, channel)));
         };
         // A locked channel needs the password proof of a `list` moments before (as Mumcord's
         // `changes`); a search alone never opens it.
         if !self.fast_proven(requester, channel, now) {
-            return deny(DenyReason::Locked);
+            return Err(deny(DenyReason::Locked));
         }
         let terms = match terms(query) {
             Ok(terms) => terms,
             Err(QueryError::TooShort) => {
-                return Answer::Hits {
+                return Err(Answer::Hits {
                     more: false,
                     hits: Vec::new(),
-                };
+                });
             }
-            Err(QueryError::TooLong) => return deny(DenyReason::TooLarge),
+            Err(QueryError::TooLong) => return Err(deny(DenyReason::TooLarge)),
         };
-        let to = before.map_or(to, |before| to.min(before));
-        let limit = limit.clamp(1, u32::try_from(max_hits).unwrap_or(u32::MAX));
-        let found = match self
-            .store
-            .search(&key, &terms, (from, to), limit, SEARCH_TIMEOUT)
-        {
-            Ok(Some(found)) => found,
-            Ok(None) => {
-                tracing::debug!("history: a search took too long");
-                return deny(DenyReason::Busy);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "history: searching failed");
-                return deny(DenyReason::Busy);
-            }
-        };
-        let (found, more) = found;
-        tracing::debug!(hits = found.len(), "history: sending search hits");
-        Answer::Hits {
-            more,
-            hits: found
-                .into_iter()
-                .map(|found| Hit {
-                    m: MessageRef {
-                        k: found.key,
-                        ts: found.sent_at,
-                    },
-                    s: excerpt(&found.text, &terms),
-                    n: found.sender_name,
-                    h: found.sender_cert,
-                })
-                .collect(),
-        }
+        Ok(SearchJob {
+            searcher,
+            key,
+            terms,
+            from,
+            to: before.map_or(to, |before| to.min(before)),
+            limit: limit.clamp(1, u32::try_from(max_hits).unwrap_or(u32::MAX)),
+        })
+    }
+
+    /// Searches of the slow carrier waiting to be run ([`SlowSearch`]).
+    pub fn take_searches(&mut self) -> Vec<SlowSearch> {
+        std::mem::take(&mut self.searches)
     }
 
     /// One background step of the search index fill (FR-7.53): due every
