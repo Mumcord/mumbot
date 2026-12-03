@@ -108,6 +108,7 @@ All notable changes to Mumbot are listed here. The format follows
 
 ### Changed
 
+- **Upgrade note (hardware):** on Intel and AMD (x86_64) the bot now needs a processor with SSE4.2 (the x86-64-v2 level): Intel Core i from 2008 on, AMD from Bulldozer (2011) on. The reason is Bovnar 2.2.0, which mumbot uses through `mumcord-p2p` 0.11.0.
 - `mumcord-p2p` is pinned to a newer commit of Mumcord's 0.11 branch (the options for direct
   mode), and `mumble-client-protocol` follows it to 0.3 so both use the same client identity.
 - **Upgrade note (history, retention):** nothing changes for a bot whose config is not edited.
