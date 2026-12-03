@@ -66,6 +66,9 @@ until when it received the channel live (`live_until`) and the gap it still asks
 (`gap_from`, `gap_to`, `gap_attempts`). The table `picture` holds each stored picture once: its
 SHA-256, size, type (png, jpeg, gif or webp), pixel size and bytes; `message_picture` links the
 messages to them. A picture no message uses any more is removed by the next retention run.
+The table `holder_cursor` keeps, per certificate of a person whose change list the bot read and
+per channel, where it stopped reading (that list's epoch and next sequence number) and when; no
+names, no texts.
 
 An older database is upgraded at the first start of the new version; all messages are kept. The
 upgrade to schema version 3 (this version) converts every stored picture to the form above,
@@ -192,6 +195,8 @@ Mumcord's own, so every holder finds the same:
 - A search runs at most 2 seconds; one person may search 5 times at once and then once every
   2 seconds on the fast link; over plugin data searches share the request budget of history
   sync. The query is never logged or stored.
+- Searches run on a read-only database connection of their own, so recording and answering
+  never wait for a search.
 
 After the update the index of the messages stored so far is built in the background, newest
 first, 500 messages every quarter of a second; recording and answering go on meanwhile. Search
@@ -229,12 +234,25 @@ dropped and counted, never shown.
   limit (they carry no text), edit records outside what the requester may read without their
   text. Records are kept at least 90 days after the change; with unlimited retention for good.
   Deletion markers go with the retention, never with the count limit or the size cap.
-- **Passed on by others**: the bot serves only changes it verified itself. A deletion that
-  someone other than the author passes on hides a message
-  the bot recorded itself at once and erases its text when the author confirms the deletion or
-  after `unconfirmed_deletion_days` (default 30); a backfilled copy is erased at once. Such
-  edits never replace a recorded text. The bot does not yet ask Mumcord users for their change
-  logs after downtime, so today these come only from tests and the tester tool.
+- **Catching up after downtime**: notices sent while the bot was away never reached it, but the
+  Mumcord clients that saw them keep them in their own change lists. The bot asks every person
+  with a certificate whose hello lists `hist2` for their list (`changes` over plugin data
+  `mumcord.history2`), for each recorded channel both receive: when the bot starts receiving the
+  channel (after its login, a move or a new listen) and when the person says hello, at most every
+  10 minutes per person and channel. It reads on from where it stopped last time (a cursor per
+  certificate and channel, forgotten after 90 days unused), up to 10 answers in a row.
+- **Only the author's word counts**: a record whose author is the person asked comes from the
+  author's own Mumcord and is carried out like a notice; an edit counts when it was made within
+  24 hours of sending, however late the bot learns of it. Every other record is passed on by
+  someone else and is treated with care:
+  - a passed-on deletion of a message the bot recorded itself hides it at once (it is no longer
+    served or found) and erases its text when the author's own list confirms the deletion, or
+    after `unconfirmed_deletion_days` (default 30). When a deletion hid something, the authors
+    present are asked for their own lists at once;
+  - a passed-on edit never replaces a text the bot recorded itself;
+  - a backfilled copy was passed on already: a deletion erases it, an edit replaces its text and
+    it then counts as coming from the person who passed the edit on;
+  - nothing passed on enters the bot's change log or is served to others.
 
 People who already saw a message keep it: those on other Mumble clients, older Mumcord versions,
 and anyone who copied it. The bot's comment says so.
@@ -242,7 +260,9 @@ and anyone who copied it. The bot's comment says so.
 For tests, the tester build carries a change out on a database file without a server
 (`mumbot history-change --database FILE --channel Lobby --key <32 hex> --sent-at <ms> --by
 <certificate hash> [--edit BODY]`, with the bot stopped) and sends a notice for a message it
-sent itself (`mumbot msg-edit --text HTML --sent-at <ms> [--edit HTML] --to NAME`).
+sent itself (`mumbot msg-edit --text HTML --sent-at <ms> [--edit HTML] --to NAME`). It also
+plays a dishonest history holder that serves invented change records of someone's messages
+(`mumbot history-forge --author NAME --record JSON …`, see [cli.md](cli.md)).
 
 ## Filling gaps after downtime
 

@@ -206,6 +206,16 @@ TCP tunnel as fallback.
 [`testenv/audio/speech.wav`](../testenv/audio/speech.wav) is a self-made, speech-like 6 s
 reference clip (about -23 dBFS).
 
+## History sync
+
+Mumcord's edit and delete tests (Mumcord spec 21) use these.
+
+| Subcommand | Does | Prints |
+| --- | --- | --- |
+| `msg-edit --text <HTML> --sent-at <MS> [--edit <HTML>] [--rev <N>] [--channel <CHANNEL>] --to <USER>…` | Send a change notice (`mumcord.msgedit`) for a channel message this bot sent at `--sent-at` with the text `--text`: an edit with `--edit`, else a deletion. | |
+| `history-forge --author <USER> --record <JSON>… [--channel <CHANNEL>] [--seconds <S>]` | Play a dishonest history holder for `--seconds` (default 60): greet everyone with `hist2`, answer every `areq` with an empty offer (so a Mumcord requester counts it as a holder of its round) and every `changes` request for the channel (default: the current one) over `mumcord.history2` with invented records of `--author`'s messages. A record is `{"text": "<original HTML>", "sent_at": <ms>}` plus optionally `"edit": "<new HTML>"` (without it a deletion), `"rev"` (default 1) and `"at"` (when the change was made, default now). The author must be online with a certificate. | `served changes to <name>` per answer |
+| `history-change --database <FILE> --channel <KEY> --key <32 HEX> --sent-at <MS> --by <CERT HASH> [--edit <HTML>] [--rev <N>]` | Carry out a change on a stopped history bot's database file as its author did it; needs no server. | what was done |
+
 ## Scripts
 
 | Subcommand | Does | Prints |

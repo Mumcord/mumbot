@@ -8,6 +8,7 @@ All notable changes to Mumbot are listed here. The format follows
 
 ### Fixed
 
+
 - Test bot: `wait-message --from` (and `Bot::wait_message`) now also finds a message whose
   sender left right after sending it. The sender was looked up among the users still online, so
   a burst of messages followed by a quick disconnect could count as lost.
@@ -27,17 +28,28 @@ All notable changes to Mumbot are listed here. The format follows
   a hit), with Mumcord's own query rules and only within what the person may read: their
   channels, messages from before they joined, `read_back_days`. The index (SQLite FTS5) is built
   in the background for messages stored before the update; new key `search` (default `true`)
-  turns it off. Queries are never logged. Thanks to @timothysu for the idea (#89)
+  turns it off. Queries are never logged. Searches run on a read-only database connection of
+  their own, so recording never waits for one. Thanks to @timothysu for the idea (#89)
 - History module: edited and deleted messages. When a Mumcord 0.11.0 user edits or deletes a
   message, the bot checks that the change comes from the author's own certificate and applies it:
   a deleted message is removed with its text, search entry and pictures, never served again and
   never brought back by backfill; an edited one is served with its new text, without earlier
-  versions. Verified changes are served to Mumcord users who were away (`changes`, kept at least
-  90 days). New key `unconfirmed_deletion_days` (default `30`). The database moves to schema
-  version 5 (search index, change log, deletion markers); every message is kept. Thanks to
+  versions; an edit may not add or remove an image. Verified changes are served to Mumcord users
+  who were away (`changes`, kept at least 90 days). New key `unconfirmed_deletion_days` (default
+  `30`). The database moves to schema version 6 (search index, change log, deletion markers,
+  cursors into other users' change lists); every message is kept. Thanks to
   @timothysu for the idea (#91)
 - Tester build: `history-change` carries a change out on a history database file, `msg-edit`
   sends a change notice for a message the test bot sent.
+- History module: catching up on edits and deletions after downtime. The bot asks the Mumcord
+  0.11.0 users on the server for their change lists when it starts receiving a channel and when
+  they say hello (at most every 10 minutes per person and channel, read on from where it stopped).
+  Only the author's own word changes a message: a deletion someone else passes on hides a
+  message the bot recorded at once and erases it when the author confirms it or after
+  `unconfirmed_deletion_days`; an edit someone else passes on never replaces a recorded text;
+  nothing passed on is served to others
+- Tester build: `history-forge` plays a dishonest history holder that serves invented change
+  records, for Mumcord's edit and delete tests.
 
 - History module: after downtime the bot fills its gaps. It asks the Mumcord users on the server
   for the messages of its recorded channels from the time it was offline, the same way a Mumcord
