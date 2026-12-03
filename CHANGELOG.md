@@ -9,6 +9,10 @@ All notable changes to Mumbot are listed here. The format follows
 ### Fixed
 
 
+- History module: a Mumcord that greets the bot the moment it joins is no longer missed. The
+  greeting could be handled before the module had taken the login over, so the bot did not know
+  the person yet: it never asked for their change list after downtime and did not treat them as
+  a history sync v2 client.
 - Test bot: `wait-message --from` (and `Bot::wait_message`) now also finds a message whose
   sender left right after sending it. The sender was looked up among the users still online, so
   a burst of messages followed by a quick disconnect could count as lost.
