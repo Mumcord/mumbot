@@ -90,6 +90,13 @@ impl Bucket {
         }
     }
 
+    /// Whether the bucket has refilled by `now`: it then behaves exactly like a new one, so
+    /// forgetting it loses nothing.
+    fn is_full(&self, now: i64) -> bool {
+        let elapsed = now.saturating_sub(self.at).max(0) as f64 / 1000.0;
+        self.tokens + elapsed * self.rate >= self.burst
+    }
+
     fn take(&mut self, now: i64) -> bool {
         let elapsed = now.saturating_sub(self.at).max(0) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);

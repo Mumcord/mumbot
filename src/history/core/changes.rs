@@ -21,6 +21,10 @@ use crate::history::v2::{
 /// Notices per sender: refill per second and burst (FR-21.26).
 const NOTICE_RATE: f64 = 0.5;
 const NOTICE_BURST: f64 = 10.0;
+/// Senders whose notice budget is remembered at once. A client can connect with a fresh
+/// certificate each time, so refilled budgets are dropped before this is reached, and past it
+/// new senders are refused until older budgets have refilled.
+const MAX_NOTICE_SENDERS: usize = 1024;
 
 /// What the notice side remembers.
 pub(super) struct Notices {
@@ -40,6 +44,21 @@ impl Default for Notices {
 impl Notices {
     pub(super) fn left(&mut self, session: u32) {
         self.assembler.forget(session);
+    }
+
+    /// Takes one notice from the budget of the certificate `cert`. Budgets that have refilled
+    /// are forgotten once the map is full, and a new sender past the cap is refused.
+    fn take_budget(&mut self, cert: &str, now: i64) -> bool {
+        if !self.budgets.contains_key(cert) && self.budgets.len() >= MAX_NOTICE_SENDERS {
+            self.budgets.retain(|_, bucket| !bucket.is_full(now));
+            if self.budgets.len() >= MAX_NOTICE_SENDERS {
+                return false;
+            }
+        }
+        self.budgets
+            .entry(cert.to_owned())
+            .or_insert_with(|| Bucket::new(NOTICE_RATE, NOTICE_BURST, now))
+            .take(now)
     }
 }
 
@@ -62,14 +81,7 @@ impl Core {
             Err(_) => return refused("malformed"),
         };
         // A notice counts once, with its first slice.
-        if slice.index == 0
-            && !self
-                .notices
-                .budgets
-                .entry(cert.clone())
-                .or_insert_with(|| Bucket::new(NOTICE_RATE, NOTICE_BURST, now))
-                .take(now)
-        {
+        if slice.index == 0 && !self.notices.take_budget(&cert, now) {
             self.notices.assembler.forget(sender);
             return refused("rate");
         }
@@ -222,4 +234,70 @@ impl Core {
 
 fn refused(why: &'static str) {
     tracing::debug!(why, "history: change notice refused");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milliseconds a drained budget needs to refill completely.
+    const REFILL_MS: i64 = (NOTICE_BURST / NOTICE_RATE * 1000.0) as i64;
+
+    fn drain(notices: &mut Notices, cert: &str, now: i64) {
+        while notices.take_budget(cert, now) {}
+    }
+
+    #[test]
+    fn many_fresh_certificates_keep_the_map_bounded() {
+        let mut notices = Notices::default();
+        for i in 0..MAX_NOTICE_SENDERS * 4 {
+            let now = i as i64 * REFILL_MS;
+            assert!(notices.take_budget(&format!("cert-{i}"), now));
+            assert!(notices.budgets.len() <= MAX_NOTICE_SENDERS);
+        }
+    }
+
+    #[test]
+    fn a_refilled_budget_is_dropped_without_losing_anything() {
+        let mut notices = Notices::default();
+        for i in 0..MAX_NOTICE_SENDERS {
+            drain(&mut notices, &format!("cert-{i}"), 0);
+        }
+        let later = REFILL_MS;
+        assert!(notices.take_budget("newcomer", later));
+        assert_eq!(notices.budgets.len(), 1);
+        // A forgotten sender starts again with the full burst, as its refilled bucket had.
+        for _ in 0..NOTICE_BURST as usize {
+            assert!(notices.take_budget("cert-0", later));
+        }
+        assert!(!notices.take_budget("cert-0", later));
+    }
+
+    #[test]
+    fn an_active_sender_keeps_its_budget() {
+        let mut notices = Notices::default();
+        for i in 1..MAX_NOTICE_SENDERS {
+            drain(&mut notices, &format!("cert-{i}"), 0);
+        }
+        drain(&mut notices, "active", REFILL_MS / 2);
+        // The newcomer clears the refilled budgets, but not the half-refilled one.
+        assert!(notices.take_budget("newcomer", REFILL_MS));
+        assert_eq!(notices.budgets.len(), 2);
+        let mut left = 0;
+        while notices.take_budget("active", REFILL_MS) {
+            left += 1;
+        }
+        assert_eq!(left, (NOTICE_BURST / 2.0) as usize);
+    }
+
+    #[test]
+    fn a_new_sender_past_the_cap_is_refused() {
+        let mut notices = Notices::default();
+        for i in 0..MAX_NOTICE_SENDERS {
+            drain(&mut notices, &format!("cert-{i}"), 0);
+        }
+        assert!(!notices.take_budget("newcomer", 1));
+        assert!(!notices.budgets.contains_key("newcomer"));
+        assert_eq!(notices.budgets.len(), MAX_NOTICE_SENDERS);
+    }
 }
