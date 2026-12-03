@@ -6,6 +6,8 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
 ### Fixed
 
 
