@@ -123,8 +123,8 @@ pub async fn run_until(
         }
         _ => None,
     };
-    // The history module's fast link (spec 07, FR-7.10): through a relay, with the bot's own
-    // certificate, so the link is pinned to the identity the server reports for the bot.
+    // The history module's fast link (spec 07, FR-7.10): through a relay or direct, with the
+    // bot's own certificate, so the link is pinned to the identity the server reports for it.
     let fast_identity = match &history {
         Some((history, _)) if history.link != Link::Off => {
             let identity = config.bot_config().identity()?;

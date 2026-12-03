@@ -127,7 +127,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// stores the live time and closes the database first (FR-7.9). Subscribe `events` before the
 /// login, so the module sees everyone arrive. `tokens` are the channel passwords the bot logs
 /// in with; with any, locked channels need the password proof. With `fast` the bot accepts the
-/// fast link through a relay (FR-7.13).
+/// fast link the config's `link` names: through a relay, direct, or both (FR-7.13, FR-7.14).
 pub async fn run<L: HistoryLink>(
     config: HistoryConfig,
     tokens: Vec<String>,
@@ -138,10 +138,9 @@ pub async fn run<L: HistoryLink>(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    let max_requesters = config.max_requesters;
     let (fast, local) = match fast {
         Some(setup) => (
-            Some(Arc::new(Fast::new(&setup.identity, max_requesters, out))),
+            Some(Arc::new(Fast::new(&setup.identity, &config, out))),
             setup.local,
         ),
         None => (None, None),
