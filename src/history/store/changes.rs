@@ -10,7 +10,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::Store;
+use super::{Origin, Store};
 use crate::history::core::SKEW_MS;
 use crate::history::hash::{Content, REF_KEY_LEN, ref_key};
 use crate::history::images;
@@ -20,8 +20,11 @@ type Key = [u8; REF_KEY_LEN];
 /// How long an edit is accepted after the message was sent: 24 hours plus 5 minutes of
 /// tolerance for clocks (Mumcord FR-21.3, FR-21.18).
 pub const EDIT_LIMIT_MS: i64 = (24 * 60 + 5) * 60 * 1000;
-/// Change records are kept at least this long after the change (MB-21.5).
+/// Change records are kept at least this long after the change (MB-21.5); a holder's cursor
+/// that was not used for this long is forgotten.
 pub const CHANGE_LOG_KEEP_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+/// Marks a full-size picture offer in a Mumcord message (Mumcord `full_image::wire`).
+const FULL_IMAGE_ATTRIBUTE: &str = "data-mumcord-full";
 
 /// What a change does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,11 +51,12 @@ pub struct Change {
 
 /// Where a change comes from (Mumcord FR-21.17, FR-21.19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trust {
+pub enum Trust<'a> {
     /// From the author: a live notice the bot verified, or a record whose holder is the author.
     Author,
-    /// From someone else: never logged or passed on (FR-21.21).
-    SecondHand,
+    /// From the change list of someone else, this holder: never logged or passed on
+    /// (FR-21.21).
+    SecondHand(&'a Origin),
 }
 
 /// Why a change was not carried out.
@@ -68,7 +72,8 @@ pub enum Refusal {
     StaleRevision,
     /// The edit adds or removes pictures, or leaves no text.
     Body,
-    /// A second-hand edit: never replaces what the bot holds (MB-21.8).
+    /// A second-hand edit of a message the bot recorded live: never replaces its text
+    /// (MB-21.8).
     SecondHand,
 }
 
@@ -77,8 +82,8 @@ pub enum Refusal {
 pub enum Applied {
     /// Carried out on a stored message.
     Done,
-    /// The message is not here: a deletion leaves its marker, an edit waits in the change log
-    /// for the original to arrive (FR-21.16); a second-hand change leaves nothing.
+    /// The message is not here: a deletion leaves its marker, an author's edit waits in the
+    /// change log for the original to arrive (FR-21.16); a second-hand edit leaves nothing.
     NotHeld,
     /// A second-hand deletion hid a message recorded live until the author confirms it.
     Hidden,
@@ -128,6 +133,15 @@ fn key16(blob: Vec<u8>) -> rusqlite::Result<Key> {
     })
 }
 
+/// A holder's epoch or sequence number, any 64-bit value, in an SQLite integer and back.
+fn to_sql(value: u64) -> i64 {
+    i64::from_ne_bytes(value.to_ne_bytes())
+}
+
+fn from_sql(value: i64) -> u64 {
+    u64::from_ne_bytes(value.to_ne_bytes())
+}
+
 fn quote_blob(keys: &[Key]) -> Option<Vec<u8>> {
     (!keys.is_empty()).then(|| keys.concat())
 }
@@ -150,6 +164,40 @@ pub(super) fn tombstoned(
         params![channel, key.as_slice(), sent_at, SKEW_MS],
         |row| row.get(0),
     )?)
+}
+
+/// Whether the author's own deletion of the message `key` sent at `sent_at` is recorded.
+fn deleted_by_author(conn: &Connection, channel: &str, key: &Key, sent_at: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tombstone
+             WHERE channel = ?1 AND ref_key = ?2 AND verified = 1
+               AND sent_at BETWEEN ?3 - ?4 AND ?3 + ?4)",
+        params![channel, key.as_slice(), sent_at, SKEW_MS],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether an edit keeps the attachments of `old`: an edit changes the text only (Mumcord
+/// FR-21.5), so it may not add or remove a picture, a full-size picture marker or an image of
+/// any other kind.
+fn same_attachments(new: &str, old: &str) -> bool {
+    let count = |body: &str, what: &str| body.to_ascii_lowercase().matches(what).count();
+    images::references(new) == images::references(old)
+        && count(new, "<img") == count(old, "<img")
+        && count(new, FULL_IMAGE_ATTRIBUTE) == count(old, FULL_IMAGE_ATTRIBUTE)
+}
+
+/// Why an edit of `target` is refused, measuring its age at `at`.
+fn edit_refusal(change: &Change, target: &Target, body: &str, at: i64) -> Option<Refusal> {
+    if at.saturating_sub(target.sent_at) >= EDIT_LIMIT_MS {
+        Some(Refusal::TooOld)
+    } else if change.rev <= target.rev {
+        Some(Refusal::StaleRevision)
+    } else if !same_attachments(body, &target.body) {
+        Some(Refusal::Body)
+    } else {
+        None
+    }
 }
 
 /// Whether an edited message whose original had the key `key` is stored.
@@ -242,15 +290,19 @@ impl Store {
     /// logged; a deletion erases the text, its search entry and (through the retention run)
     /// its unused pictures, and keeps a marker without text or name; an edit keeps no earlier
     /// version.
-    pub fn apply_change(&self, change: &Change, trust: Trust, now: i64) -> Result<Applied> {
+    pub fn apply_change(&self, change: &Change, trust: Trust<'_>, now: i64) -> Result<Applied> {
         let tx = self.conn.unchecked_transaction()?;
         let applied = match (&change.kind, trust) {
             (ChangeKind::Delete, Trust::Author) => self.delete_verified(&tx, change, now)?,
-            (ChangeKind::Delete, Trust::SecondHand) => self.delete_second_hand(&tx, change, now)?,
+            (ChangeKind::Delete, Trust::SecondHand(_)) => {
+                self.delete_second_hand(&tx, change, now)?
+            }
             (ChangeKind::Edit(body), Trust::Author) => {
                 self.edit_verified(&tx, change, body, now)?
             }
-            (ChangeKind::Edit(_), Trust::SecondHand) => Applied::Refused(Refusal::SecondHand),
+            (ChangeKind::Edit(body), Trust::SecondHand(holder)) => {
+                self.edit_second_hand(&tx, change, body, holder)?
+            }
         };
         tx.commit()?;
         Ok(applied)
@@ -278,6 +330,14 @@ impl Store {
         let (key, sent_at) = target
             .as_ref()
             .map_or((change.key, change.sent_at), |t| (t.original, t.sent_at));
+        // A deletion is logged once: the same notice again, or the author's record of a
+        // deletion the bot already carried out, changes nothing.
+        if target.is_none()
+            && hidden == 0
+            && deleted_by_author(conn, &change.channel, &key, sent_at)?
+        {
+            return Ok(Applied::Refused(Refusal::Deleted));
+        }
         if let Some(target) = &target {
             conn.execute("DELETE FROM message WHERE id = ?1", [target.id])?;
         }
@@ -364,19 +424,68 @@ impl Store {
                 if now.saturating_sub(change.sent_at) >= EDIT_LIMIT_MS {
                     return Ok(Applied::Refused(Refusal::TooOld));
                 }
+                let logged = logged_edit(
+                    conn,
+                    &change.channel,
+                    &change.key,
+                    change.sent_at,
+                    Some(&change.by),
+                )?;
+                if logged.is_some_and(|logged| logged.rev >= change.rev) {
+                    return Ok(Applied::Refused(Refusal::StaleRevision));
+                }
                 log(conn, change, &change.key, change.sent_at, Some(body))?;
                 return Ok(Applied::NotHeld);
             }
         };
-        if now.saturating_sub(target.sent_at) >= EDIT_LIMIT_MS {
-            return Ok(Applied::Refused(Refusal::TooOld));
+        if let Some(refusal) = edit_refusal(change, &target, body, now) {
+            return Ok(Applied::Refused(refusal));
         }
-        if change.rev <= target.rev {
-            return Ok(Applied::Refused(Refusal::StaleRevision));
+        self.replace_body(conn, change, &target, body)?;
+        log(conn, change, &target.original, target.sent_at, Some(body))?;
+        Ok(Applied::Done)
+    }
+
+    /// A passed-on edit (Mumcord FR-21.19): it never puts new words on a message the bot
+    /// recorded live. A copy that came by backfill was hearsay already, so it takes the new
+    /// text and from now on counts as coming from the holder that passed the edit on. Never
+    /// logged (FR-21.21). Its age is measured at the change: an edit made in time counts
+    /// however late it arrives.
+    fn edit_second_hand(
+        &self,
+        conn: &Connection,
+        change: &Change,
+        body: &str,
+        holder: &Origin,
+    ) -> Result<Applied> {
+        if tombstoned(conn, &change.channel, &change.key, change.sent_at)? {
+            return Ok(Applied::Refused(Refusal::Deleted));
         }
-        if images::references(body) != images::references(&target.body) {
-            return Ok(Applied::Refused(Refusal::Body));
+        let Found::Mine(target) = find(conn, change)? else {
+            return Ok(Applied::NotHeld);
+        };
+        if !target.backfilled {
+            return Ok(Applied::Refused(Refusal::SecondHand));
         }
+        if let Some(refusal) = edit_refusal(change, &target, body, change.at) {
+            return Ok(Applied::Refused(refusal));
+        }
+        self.replace_body(conn, change, &target, body)?;
+        conn.execute(
+            "UPDATE message SET origin_name = ?2, origin_cert = ?3 WHERE id = ?1",
+            params![target.id, holder.name, holder.cert],
+        )?;
+        Ok(Applied::Done)
+    }
+
+    /// Puts the edited `body` in place of the text of `target`; no earlier version is kept.
+    fn replace_body(
+        &self,
+        conn: &Connection,
+        change: &Change,
+        target: &Target,
+        body: &str,
+    ) -> Result<()> {
         let current = ref_key(&Content {
             channel: &change.channel,
             sender_name: &target.sender_name,
@@ -398,9 +507,50 @@ impl Store {
             ],
         )?;
         // The update dropped the old search entry (trigger), so search finds the new text only.
-        self.index(conn, target.id, body)?;
-        log(conn, change, &target.original, target.sent_at, Some(body))?;
-        Ok(Applied::Done)
+        self.index(conn, target.id, body)
+    }
+
+    /// Where the change list of the holder with the certificate `holder` was read up to for
+    /// `channel`: its epoch and the next sequence number (MB-21.8).
+    pub fn holder_cursor(&self, holder: &str, channel: &str) -> Result<Option<(u64, u64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT epoch, next FROM holder_cursor WHERE holder_cert = ?1 AND channel = ?2",
+                params![holder, channel],
+                |row| Ok((from_sql(row.get(0)?), from_sql(row.get(1)?))),
+            )
+            .optional()?)
+    }
+
+    pub fn set_holder_cursor(
+        &self,
+        holder: &str,
+        channel: &str,
+        (epoch, next): (u64, u64),
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO holder_cursor (holder_cert, channel, epoch, next, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (holder_cert, channel)
+             DO UPDATE SET epoch = ?3, next = ?4, updated_at = ?5",
+            params![holder, channel, to_sql(epoch), to_sql(next), now],
+        )?;
+        Ok(())
+    }
+
+    /// The certificates of the authors whose messages in `channel` are hidden by a deletion
+    /// someone else passed on, so their own client can be asked to confirm it.
+    pub fn hidden_authors(&self, channel: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT sender_cert FROM hidden_message
+             WHERE channel = ?1 AND sender_cert IS NOT NULL",
+        )?;
+        let authors = stmt
+            .query_map([channel], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(authors)
     }
 
     /// Prunes what the change log and its markers keep (FR-7.66, MB-21.5, MB-21.8): records
@@ -416,6 +566,10 @@ impl Store {
         let mut removed = self.conn.execute(
             "DELETE FROM hidden_message WHERE hidden_at < ?1",
             [unconfirmed_before],
+        )?;
+        self.conn.execute(
+            "DELETE FROM holder_cursor WHERE updated_at < ?1",
+            [now - CHANGE_LOG_KEEP_MS],
         )?;
         if let Some(before) = retention_before {
             removed += self.conn.execute(

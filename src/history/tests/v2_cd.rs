@@ -124,7 +124,10 @@ impl Holder {
             for (to, data_id, data) in self.core.take_outgoing(self.now) {
                 assert_eq!((to, data_id), (vec![who], "mumcord.history2"));
                 let slice = slicing.decode_packet(&data).expect("slice");
-                assert_eq!(slice.id, 7);
+                // The bot's own requests for Carol's change list are not the answer.
+                if slice.id != 7 {
+                    continue;
+                }
                 if let Assembled::Document(document) = assembler.push(BOT, slice) {
                     return Some(v2::decode_answer(&document).expect("answer").answer);
                 }
@@ -456,6 +459,14 @@ fn a_verified_edit_is_served_with_its_new_text_and_the_original_key() {
     );
 }
 
+/// Carol as the holder of a change list.
+fn carols_history() -> Origin {
+    Origin {
+        name: "Carol".into(),
+        cert: "fedcba9876543210fedcba9876543210fedcba98".into(),
+    }
+}
+
 fn change(key: [u8; 16], sent_at: i64, kind: ChangeKind) -> Change {
     Change {
         channel: "Lobby".into(),
@@ -549,13 +560,14 @@ fn a_second_hand_deletion_hides_at_once_and_is_erased_on_confirmation_or_in_time
     let refs = bot.refs_of(CAROL, LOBBY);
     let now = bot.now;
     let store = bot.core.store();
+    let holder = carols_history();
     let hearsay = Change {
         sent_at: refs[0].ts,
         ..change(refs[0].k, 0, ChangeKind::Delete)
     };
     assert_eq!(
         store
-            .apply_change(&hearsay, Trust::SecondHand, now)
+            .apply_change(&hearsay, Trust::SecondHand(&holder), now)
             .expect("apply"),
         Applied::Hidden
     );
@@ -565,9 +577,9 @@ fn a_second_hand_deletion_hides_at_once_and_is_erased_on_confirmation_or_in_time
     };
     assert_eq!(
         store
-            .apply_change(&edit, Trust::SecondHand, now)
+            .apply_change(&edit, Trust::SecondHand(&holder), now)
             .expect("apply"),
-        Applied::Refused(Refusal::SecondHand)
+        Applied::Refused(Refusal::Deleted)
     );
     let hidden = |bot: &Holder| -> i64 {
         bot.core
@@ -596,7 +608,7 @@ fn a_second_hand_deletion_hides_at_once_and_is_erased_on_confirmation_or_in_time
         ..change(refs[1].k, 0, ChangeKind::Delete)
     };
     store
-        .apply_change(&other, Trust::SecondHand, now)
+        .apply_change(&other, Trust::SecondHand(&holder), now)
         .expect("apply");
     assert_eq!(hidden(&bot), 1);
     bot.core.prune(now + 31 * DAY);
@@ -678,4 +690,191 @@ fn backfill_never_brings_back_a_deleted_message_and_stores_originals_edited() {
             .expect("insert"),
         Backfilled::Duplicate
     );
+}
+
+/// Alice's Lobby message as a backfilled or recorded row, and its reference key.
+fn alices(body: &str, sent_at: i64) -> (Record, [u8; 16]) {
+    let record = Record {
+        channel: "Lobby".into(),
+        sender_name: "Alice".into(),
+        sender_cert: Some(ALICE_CERT.into()),
+        sent_at,
+        body: body.into(),
+    };
+    let key = crate::history::hash::ref_key(&crate::history::hash::Content {
+        channel: &record.channel,
+        sender_name: &record.sender_name,
+        sender_cert_hash: record.sender_cert.as_deref(),
+        sent_at,
+        body,
+    });
+    (record, key)
+}
+
+#[test]
+fn an_authors_deletion_and_edit_are_logged_once() {
+    let bot = Holder::with(unlimited());
+    let store = bot.core.store();
+    let now = START + 60_000;
+    let gone = change([1; 16], START, ChangeKind::Delete);
+    assert_eq!(
+        store
+            .apply_change(&gone, Trust::Author, now)
+            .expect("apply"),
+        Applied::NotHeld
+    );
+    // The same notice again, or the author's own record of it read later.
+    assert_eq!(
+        store
+            .apply_change(&gone, Trust::Author, now)
+            .expect("apply"),
+        Applied::Refused(Refusal::Deleted)
+    );
+    let fixed = change([2; 16], START, ChangeKind::Edit("fix".into()));
+    store
+        .apply_change(&fixed, Trust::Author, now)
+        .expect("apply");
+    assert_eq!(
+        store
+            .apply_change(&fixed, Trust::Author, now)
+            .expect("apply"),
+        Applied::Refused(Refusal::StaleRevision)
+    );
+    let (log, _) = store.changes_from("Lobby", 1, 10).expect("log");
+    assert_eq!(log.len(), 2, "one record per change");
+}
+
+#[test]
+fn an_edit_never_adds_or_removes_an_image_or_a_full_size_picture() {
+    let mut bot = Holder::with(unlimited());
+    let body = "look <a data-mumcord-full=\"1\">here</a>";
+    bot.record(START, ALICE, LOBBY, body);
+    let (_, key) = alices(body, START);
+    let store = bot.core.store();
+    let now = START + 1_000;
+    for new in [
+        "look here",
+        "look <a data-mumcord-full=\"1\">here</a> <img src=\"https://example.invalid/a.png\">",
+    ] {
+        assert_eq!(
+            store
+                .apply_change(
+                    &change(key, START, ChangeKind::Edit(new.into())),
+                    Trust::Author,
+                    now
+                )
+                .expect("apply"),
+            Applied::Refused(Refusal::Body),
+            "{new}"
+        );
+    }
+    assert_eq!(
+        store
+            .apply_change(
+                &change(
+                    key,
+                    START,
+                    ChangeKind::Edit("see <a data-mumcord-full=\"1\">there</a>".into())
+                ),
+                Trust::Author,
+                now
+            )
+            .expect("apply"),
+        Applied::Done
+    );
+}
+
+#[test]
+fn a_passed_on_edit_replaces_only_a_backfilled_copy() {
+    let mut bot = Holder::with(unlimited());
+    bot.record(START, ALICE, LOBBY, "live text");
+    let (_, live_key) = alices("live text", START);
+    let (copy, copy_key) = alices("teh copy", START + 10_000);
+    let dave = Origin {
+        name: "Dave".into(),
+        cert: "dd".repeat(20),
+    };
+    let store = bot.core.store();
+    store
+        .insert_backfilled(&copy, &dave, START + 20_000)
+        .expect("insert");
+    let carol = carols_history();
+    // Made within 24 hours of sending, read two days later.
+    let late = START + 2 * DAY;
+    let edit = |key, sent_at, body: &str| Change {
+        at: sent_at + 60_000,
+        ..change(key, sent_at, ChangeKind::Edit(body.into()))
+    };
+    assert_eq!(
+        store
+            .apply_change(
+                &edit(live_key, START, "forged"),
+                Trust::SecondHand(&carol),
+                late
+            )
+            .expect("apply"),
+        Applied::Refused(Refusal::SecondHand),
+        "never new words on a message recorded live"
+    );
+    assert_eq!(
+        store
+            .apply_change(
+                &edit(copy_key, copy.sent_at, "the copy"),
+                Trust::SecondHand(&carol),
+                late
+            )
+            .expect("apply"),
+        Applied::Done,
+        "hearsay replaces hearsay"
+    );
+    assert_eq!(
+        store
+            .apply_change(
+                &edit([7; 16], START, "nothing here"),
+                Trust::SecondHand(&carol),
+                late
+            )
+            .expect("apply"),
+        Applied::NotHeld
+    );
+    let bodies: Vec<String> = store
+        .messages_between("Lobby", 0, i64::MAX, 10)
+        .expect("read")
+        .into_iter()
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(bodies, ["live text", "the copy"]);
+    let origin: String = store
+        .conn()
+        .query_row(
+            "SELECT origin_name FROM message WHERE body = 'the copy'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("origin");
+    assert_eq!(origin, "Carol", "the copy now comes from Carol's history");
+    let (log, _) = store.changes_from("Lobby", 1, 10).expect("log");
+    assert!(log.is_empty(), "second-hand changes are never logged");
+}
+
+#[test]
+fn cursors_of_other_holders_are_kept_per_channel_and_forgotten_unused() {
+    let bot = Holder::with(unlimited());
+    let store = bot.core.store();
+    assert_eq!(store.holder_cursor("aa", "Lobby").expect("read"), None);
+    store
+        .set_holder_cursor("aa", "Lobby", (u64::MAX, 7), START)
+        .expect("write");
+    store
+        .set_holder_cursor("aa", "Lobby", (u64::MAX, 9), START)
+        .expect("write");
+    assert_eq!(
+        store.holder_cursor("aa", "Lobby").expect("read"),
+        Some((u64::MAX, 9))
+    );
+    assert_eq!(store.holder_cursor("aa", "Raid").expect("read"), None);
+    store
+        .prune_changes(START + 91 * DAY, None, START)
+        .expect("prune");
+    assert_eq!(store.holder_cursor("aa", "Lobby").expect("read"), None);
 }

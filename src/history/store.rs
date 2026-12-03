@@ -26,8 +26,9 @@ pub use search::Found;
 /// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
 /// backfilled messages and the table `channel_state`; version 3 (spec 07) the reference keys,
 /// the pictures and incremental auto-vacuum; version 4 the search index; version 5 the change
-/// log, deletion markers and edited messages.
-const SCHEMA_VERSION: i64 = 5;
+/// log, deletion markers and edited messages; version 6 the cursors into other holders' change
+/// lists.
+const SCHEMA_VERSION: i64 = 6;
 /// `PRAGMA auto_vacuum` value of incremental auto-vacuum.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// Free pages returned to the file system per step after a retention run (FR-7.6).
@@ -309,6 +310,21 @@ impl Store {
             )?;
             tx.execute_batch("PRAGMA user_version = 5;")?;
             tx.commit()?;
+        }
+        if version < 6 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS holder_cursor (
+                     holder_cert TEXT NOT NULL,
+                     channel TEXT NOT NULL,
+                     epoch INTEGER NOT NULL,
+                     next INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (holder_cert, channel)
+                 );
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
         }
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
         if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
@@ -1132,7 +1148,7 @@ mod tests {
         let path = dir.path().join("history.sqlite3");
         let newer = Connection::open(&path).expect("open");
         newer
-            .pragma_update(None, "user_version", 4)
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .expect("version");
         drop(newer);
         assert!(Store::open(&path).is_err());
