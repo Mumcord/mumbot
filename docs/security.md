@@ -78,6 +78,14 @@ data, and say in your community how long you keep it (the bot's comment states i
 counts, sizes and errors only, never message texts, names, certificate hashes or addresses.
 Messages that came by backfill stay second-hand and are marked so when the bot passes them on.
 
+With `search` (on by default) the archive can be searched by everyone who may read a channel,
+within the same limits as reading it: only channels they receive, only messages from before they
+joined and within `read_back_days`. Queries are never logged or stored, a search stops after 2
+seconds and has its own rate limit. Edits and deletions are carried out only when they come from
+the author's own certificate as the server reports it; a deleted message leaves only a marker
+without text or name, and the bot serves only changes it verified itself. It cannot recall a
+message from people who already saw it.
+
 ## The bot's client certificate (its identity)
 
 - On first start the bot creates its own client certificate in its data folder

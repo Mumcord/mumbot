@@ -92,6 +92,8 @@ fn history_config(dir: &Path, name: &str) -> Arc<WebhookConfig> {
             link: mumbot::history::config::Link::Relay,
             max_requesters: 8,
             record_images: true,
+            search: true,
+            unconfirmed_deletion_days: 30,
         }),
         plugins: None,
         voice: Default::default(),
@@ -1210,6 +1212,7 @@ async fn the_read_back_limit_ends_what_people_can_load() {
                 comment_contains: Some(
                     "Messages are kept without a time limit. Pictures posted in the chat are \
                      stored with the messages. People who join can read the last 14 days. \
+                     Mumcord users can search the recorded messages of channels they are in. \
                      Private messages and voice are never recorded."
                         .to_owned(),
                 ),

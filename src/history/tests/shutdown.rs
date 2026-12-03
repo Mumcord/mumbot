@@ -16,10 +16,6 @@ impl HistoryLink for Link {
         Some(state())
     }
 
-    async fn send(&self, _receivers: &[u32], _data: Vec<u8>) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     async fn send_plugin(
         &self,
         _receivers: &[u32],

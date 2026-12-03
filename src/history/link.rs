@@ -511,6 +511,7 @@ async fn serve_stream(
                 vec![v2::encode_answer(&Answer::Blob { bytes }, true)],
                 false,
             ),
+            FastReply::Answer(answer) => (vec![v2::encode_answer(&answer, true)], false),
             FastReply::Deny(why) => (vec![v2::encode_answer(&Answer::Deny { why }, true)], false),
         };
         for document in documents {

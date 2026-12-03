@@ -337,16 +337,6 @@ impl HistoryLink for Arc<BotApi> {
         Some(bot.state())
     }
 
-    async fn send(&self, receivers: &[u32], data: Vec<u8>) -> Result<()> {
-        let guard = self.bot.lock().await;
-        let bot = guard
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("bot is not connected"))?;
-        bot.handle()
-            .send_plugin_data(receivers, history::wire::DATA_ID, data)?;
-        Ok(())
-    }
-
     async fn send_plugin(&self, receivers: &[u32], data_id: &str, data: Vec<u8>) -> Result<()> {
         let guard = self.bot.lock().await;
         let bot = guard

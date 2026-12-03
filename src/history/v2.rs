@@ -1,7 +1,8 @@
-//! The wire format of history sync v2 on the fast link (spec 07, FR-7.20 … FR-7.27), ported
+//! The wire format of history sync v2 (spec 07, FR-7.20 … FR-7.27, FR-7.50, FR-7.61), ported
 //! unchanged from Mumcord's `crates/engine/src/history_sync/v2/wire.rs` (Mumcord spec 16
 //! section 4.4): Mumcord decodes what the bot writes, so every byte must stay identical. The
-//! fixtures in `tests/v2_fixtures.txt` were written by Mumcord's own code.
+//! fixtures in `tests/v2_fixtures.txt` were written by Mumcord's own code. The same documents
+//! travel on the fast link (framed, [`frame`]) and on plugin data ([`super::slices`]).
 //!
 //! A request and every frame of its answer is one Bovnar document behind a 4-byte big-endian
 //! length. Every document has the entries `v` (the layout version) and `t` (the message type);
@@ -40,6 +41,16 @@ pub const MAX_BLOB: usize = 512 * 1024;
 pub const STREAM_KIND: u8 = 6;
 /// Bytes of a reference key.
 pub const REF_KEY_LEN: usize = 16;
+/// Most hits of one `search` answer (FR-16.43).
+pub const MAX_HITS: usize = 50;
+/// Longest search query in bytes (FR-16.32).
+pub const MAX_QUERY: usize = 128;
+/// Longest excerpt of a hit in bytes (FR-16.30).
+pub const MAX_EXCERPT: usize = 300;
+/// Most records of one `changes` answer (FR-16.43).
+pub const MAX_CHANGES: usize = 1000;
+/// Quote keys of one change record at most (spec 21 FR-21.40).
+pub const MAX_QUOTE_KEYS: usize = 8;
 
 /// Longest sender name, in bytes.
 const MAX_NAME: usize = 512;
@@ -104,8 +115,22 @@ pub enum Request {
     },
     /// The answer to a `chal`: one proof per password the requester knows.
     Proof { macs: Vec<Mac> },
-    /// A well-formed request of a kind this client does not serve (`search`, `changes`, or any
-    /// unknown `t`): answered with deny `unsupported` (FR-16.5).
+    /// Messages matching `query`, newest first, sent before `before` if given (FR-16.30).
+    Search {
+        channel: u32,
+        query: String,
+        before: Option<i64>,
+        limit: u32,
+    },
+    /// What was edited or deleted since the cursor `since` (epoch, sequence number); `None`
+    /// reads the change log from its start (FR-16.31).
+    Changes {
+        channel: u32,
+        since: Option<(u64, u64)>,
+        limit: u32,
+    },
+    /// A well-formed request of a kind this client does not serve (any unknown `t`):
+    /// answered with deny `unsupported` (FR-16.5).
     Unsupported,
 }
 
@@ -164,11 +189,47 @@ pub struct Message {
     pub edited: Option<Edited>,
 }
 
-/// When a message was edited, and the reference key of its original text.
+/// When a message was edited, the reference key of its original text and the revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Edited {
     pub at: i64,
     pub k: RefKey,
+    /// Entry `rev` (spec 21 amendment of FR-16.28); a holder that sends none means 1.
+    pub rev: u32,
+}
+
+/// What a change record does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeWhat {
+    /// `b` is absent for a message older than the holder shares (FR-16.42).
+    Edit {
+        body: Option<String>,
+    },
+    Delete,
+}
+
+/// One record of a `changes` answer (FR-16.31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRecord {
+    pub q: u64,
+    pub what: ChangeWhat,
+    /// The message as originally sent.
+    pub m: MessageRef,
+    pub at: i64,
+    /// The author's certificate hash.
+    pub by: String,
+    pub rev: u32,
+    pub qk: Vec<[u8; 16]>,
+}
+
+/// One hit of a `hits` answer (FR-16.30): not a whole message, only an excerpt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub m: MessageRef,
+    pub n: String,
+    pub h: Option<String>,
+    /// Plain text around the first match, at most [`MAX_EXCERPT`] bytes.
+    pub s: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +246,20 @@ pub enum Answer {
     },
     Blob {
         bytes: Vec<u8>,
+    },
+    /// Change records, oldest first. `epoch` and `next` are the cursor for the next request;
+    /// `reset`: the requester's epoch was unknown and the list starts from the beginning.
+    Changes {
+        epoch: u64,
+        next: u64,
+        more: bool,
+        reset: bool,
+        records: Vec<ChangeRecord>,
+    },
+    /// Search hits, newest first; `more`: further hits exist before the oldest one.
+    Hits {
+        more: bool,
+        hits: Vec<Hit>,
     },
     /// The channel is locked: the requester answers with [`Request::Proof`].
     Chal {
@@ -245,6 +320,35 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
             }
             w.end_array_row()
         }
+        Request::Search {
+            channel,
+            query,
+            before,
+            limit,
+        } => {
+            head(w, "search", false)?;
+            w.write_uint("c", (*channel).into(), 32, Base::DECIMAL)?;
+            w.write_string("q", &carryable(query))?;
+            if let Some(before) = before {
+                write_time(w, "before", *before)?;
+            }
+            w.write_uint("limit", (*limit).into(), 32, Base::DECIMAL)
+        }
+        Request::Changes {
+            channel,
+            since,
+            limit,
+        } => {
+            head(w, "changes", false)?;
+            w.write_uint("c", (*channel).into(), 32, Base::DECIMAL)?;
+            if let Some((epoch, seq)) = since {
+                w.begin_struct("since")?;
+                w.write_uint("e", *epoch, 64, Base::DECIMAL)?;
+                w.write_uint("q", *seq, 64, Base::DECIMAL)?;
+                w.end_struct()?;
+            }
+            w.write_uint("limit", (*limit).into(), 32, Base::DECIMAL)
+        }
         Request::Unsupported => head(w, "unsupported", false),
     });
     // Every entry of a request has a bounded size and holds no text Bovnar cannot carry, so
@@ -261,13 +365,7 @@ pub fn decode_request(document: &[u8]) -> Result<Request, WireError> {
             channel: channel(&doc)?,
             before: time(required(doc.get("before"))?)?,
             after: optional(doc.get("after")).map(time).transpose()?,
-            limit: match optional(doc.get("limit")) {
-                None => MAX_LIST as u32,
-                Some(node) => match uint(node, u64::MAX)? {
-                    0 => return Err(WireError::Malformed),
-                    limit => limit.min(MAX_LIST as u64) as u32,
-                },
-            },
+            limit: limit(&doc, MAX_LIST)?,
             dir: match optional(doc.get("dir")) {
                 None => Dir::Back,
                 Some(node) => match text(node, MAX_KIND)? {
@@ -294,6 +392,26 @@ pub fn decode_request(document: &[u8]) -> Result<Request, WireError> {
             macs: list(required(doc.get("macs"))?, MAX_PROOFS)?
                 .map(octets)
                 .collect::<Result<_, _>>()?,
+        },
+        "search" => Request::Search {
+            channel: channel(&doc)?,
+            query: match text(required(doc.get("q"))?, MAX_QUERY) {
+                Ok(query) if !query.trim().is_empty() => query.to_owned(),
+                _ => return Err(WireError::Malformed),
+            },
+            before: optional(doc.get("before")).map(time).transpose()?,
+            limit: limit(&doc, MAX_HITS)?,
+        },
+        "changes" => Request::Changes {
+            channel: channel(&doc)?,
+            since: match optional(doc.get("since")) {
+                Some(since) => Some((
+                    uint(required(since.get("e"))?, u64::MAX)?,
+                    uint(required(since.get("q"))?, u64::MAX)?,
+                )),
+                None => None,
+            },
+            limit: limit(&doc, MAX_CHANGES)?,
         },
         _ => Request::Unsupported,
     };
@@ -324,6 +442,42 @@ pub fn encode_answer(answer: &Answer, last: bool) -> Vec<u8> {
         Answer::Blob { bytes } => {
             head(w, "blob", last)?;
             w.write_octets("d", bytes)
+        }
+        Answer::Changes {
+            epoch,
+            next,
+            more,
+            reset,
+            records,
+        } => {
+            head(w, "changes", last)?;
+            w.write_uint("e", *epoch, 64, Base::DECIMAL)?;
+            w.write_uint("next", *next, 64, Base::DECIMAL)?;
+            w.write_bool("more", *more)?;
+            w.write_bool("reset", *reset)?;
+            begin_list(w, "m")?;
+            for record in records {
+                write_change(w, record)?;
+            }
+            w.end_array_row()
+        }
+        Answer::Hits { more, hits } => {
+            head(w, "hits", last)?;
+            w.write_uint("n", hits.len() as u64, 32, Base::DECIMAL)?;
+            w.write_bool("more", *more)?;
+            begin_list(w, "m")?;
+            for hit in hits {
+                w.emit(Event::StructStart, EmitSpec::NONE)?;
+                w.begin_struct("m")?;
+                w.write_octets("k", &hit.m.k)?;
+                write_time(w, "ts", hit.m.ts)?;
+                w.end_struct()?;
+                w.write_string("n", &carryable(&hit.n))?;
+                write_optional_string(w, "h", hit.h.as_deref())?;
+                w.write_string("s", &carryable(&hit.s))?;
+                w.emit(Event::StructEnd, EmitSpec::NONE)?;
+            }
+            w.end_array_row()
         }
         Answer::Chal { nonce } => {
             head(w, "chal", last)?;
@@ -367,6 +521,27 @@ pub fn decode_answer(document: &[u8]) -> Result<AnswerFrame, WireError> {
             }
             Answer::Blob {
                 bytes: bytes.to_vec(),
+            }
+        }
+        "changes" => Answer::Changes {
+            epoch: uint(required(doc.get("e"))?, u64::MAX)?,
+            next: uint(required(doc.get("next"))?, u64::MAX)?,
+            more: flag(required(doc.get("more"))?)?,
+            reset: flag(required(doc.get("reset"))?)?,
+            records: list(required(doc.get("m"))?, MAX_CHANGES)?
+                .map(read_change)
+                .collect::<Result<_, _>>()?,
+        },
+        "hits" => {
+            let hits: Vec<Hit> = list(required(doc.get("m"))?, MAX_HITS)?
+                .map(read_hit)
+                .collect::<Result<_, _>>()?;
+            if uint(required(doc.get("n"))?, u64::MAX)? != hits.len() as u64 {
+                return Err(WireError::Malformed);
+            }
+            Answer::Hits {
+                more: flag(required(doc.get("more"))?)?,
+                hits,
             }
         }
         "chal" => Answer::Chal {
@@ -459,7 +634,7 @@ pub fn frame_len(header: [u8; 4]) -> Result<usize, WireError> {
 
 /// Writes one document of at most [`MAX_FRAME`] bytes; `None` if it does not fit or holds
 /// something Bovnar cannot carry.
-fn document(write: impl FnOnce(&mut Writer) -> bovnar::Result<()>) -> Option<Vec<u8>> {
+pub(crate) fn document(write: impl FnOnce(&mut Writer) -> bovnar::Result<()>) -> Option<Vec<u8>> {
     let mut w = Writer::to_mem(MAX_FRAME, false).ok()?;
     write(&mut w).and_then(|()| w.finish()).ok()?;
     Some(w.get_output().to_vec())
@@ -481,17 +656,17 @@ fn write_deny(w: &mut Writer, why: DenyReason, last: bool) -> bovnar::Result<()>
 
 /// A time in Unix milliseconds. The format has no times before 1970, so a negative one (a
 /// broken clock) is written as 0.
-fn write_time(w: &mut Writer, key: &str, ms: i64) -> bovnar::Result<()> {
+pub(crate) fn write_time(w: &mut Writer, key: &str, ms: i64) -> bovnar::Result<()> {
     w.write_uint(key, u64::try_from(ms).unwrap_or(0), 64, Base::DECIMAL)
 }
 
-fn begin_list(w: &mut Writer, key: &str) -> bovnar::Result<()> {
+pub(crate) fn begin_list(w: &mut Writer, key: &str) -> bovnar::Result<()> {
     w.emit(Event::AssignmentStart, EmitSpec::key(key))?;
     w.begin_array_row()
 }
 
 /// A byte value as a list item; [`Writer::write_octets`] only writes entries.
-fn write_octets_item(w: &mut Writer, value: &[u8]) -> bovnar::Result<()> {
+pub(crate) fn write_octets_item(w: &mut Writer, value: &[u8]) -> bovnar::Result<()> {
     let none = ValueTypeSpec::default();
     w.event(Event::OctetStreamStart, TokenType::Identifier, none, &[])?;
     w.event(Event::Data, TokenType::OctetStream, none, value)?;
@@ -524,6 +699,7 @@ fn write_message(w: &mut Writer, message: &Message) -> bovnar::Result<()> {
             w.begin_struct("e")?;
             write_time(w, "at", edited.at)?;
             w.write_octets("k", &edited.k)?;
+            w.write_uint("rev", edited.rev.into(), 32, Base::DECIMAL)?;
             w.end_struct()?;
         }
         None => w.write_null("e")?,
@@ -541,7 +717,7 @@ fn write_optional_string(w: &mut Writer, key: &str, value: Option<&str>) -> bovn
 /// `text` as a Bovnar string can hold it: the format has no ASCII control characters other
 /// than tab to carriage return, so the others become `_` (as in a file offer). One byte stays
 /// one byte, so the length limits hold.
-fn carryable(text: &str) -> Cow<'_, str> {
+pub(crate) fn carryable(text: &str) -> Cow<'_, str> {
     let forbidden = |c: char| matches!(c, '\0'..='\u{8}' | '\u{e}'..='\u{1f}' | '\u{7f}');
     if text.contains(forbidden) {
         Cow::Owned(text.replace(forbidden, "_"))
@@ -552,7 +728,17 @@ fn carryable(text: &str) -> Cow<'_, str> {
 
 /// Parses a document after checking its size and nesting, and refuses a higher layout version.
 fn parse(document: &[u8]) -> Result<DomDoc, WireError> {
-    if document.len() > MAX_FRAME {
+    parse_document(document, MAX_FRAME, VERSION)
+}
+
+/// Parses a document of at most `max` bytes whose layout version `v` is at most `version`;
+/// shared with the other features that send Bovnar documents (spec 21 FR-21.25).
+pub(crate) fn parse_document(
+    document: &[u8],
+    max: usize,
+    version: u64,
+) -> Result<DomDoc, WireError> {
+    if document.len() > max {
         return Err(WireError::TooLarge);
     }
     // The document parser reads up to the format's own limit of 255 levels; the reader takes a
@@ -568,9 +754,9 @@ fn parse(document: &[u8]) -> Result<DomDoc, WireError> {
     let doc = DomDoc::parse(document).map_err(|_| WireError::Malformed)?;
     match uint(required(doc.get("v"))?, u64::MAX)? {
         0 => Err(WireError::Malformed),
-        version if version > VERSION => Err(WireError::Version(
-            u32::try_from(version).unwrap_or(u32::MAX),
-        )),
+        found if found > version => {
+            Err(WireError::Version(u32::try_from(found).unwrap_or(u32::MAX)))
+        }
         _ => Ok(doc),
     }
 }
@@ -591,22 +777,22 @@ fn channel(doc: &DomDoc) -> Result<u32, WireError> {
     Ok(uint(required(doc.get("c"))?, u32::MAX.into())? as u32)
 }
 
-fn required(node: Option<DomNode<'_>>) -> Result<DomNode<'_>, WireError> {
+pub(crate) fn required(node: Option<DomNode<'_>>) -> Result<DomNode<'_>, WireError> {
     node.ok_or(WireError::Malformed)
 }
 
 /// An optional entry: `null` is absent, like a missing one.
-fn optional(node: Option<DomNode<'_>>) -> Option<DomNode<'_>> {
+pub(crate) fn optional(node: Option<DomNode<'_>>) -> Option<DomNode<'_>> {
     node.filter(|node| !node.is_null())
 }
 
-fn uint(node: DomNode<'_>, max: u64) -> Result<u64, WireError> {
+pub(crate) fn uint(node: DomNode<'_>, max: u64) -> Result<u64, WireError> {
     node.as_u64()
         .filter(|value| *value <= max)
         .ok_or(WireError::Malformed)
 }
 
-fn time(node: DomNode<'_>) -> Result<i64, WireError> {
+pub(crate) fn time(node: DomNode<'_>) -> Result<i64, WireError> {
     Ok(uint(node, i64::MAX as u64)? as i64)
 }
 
@@ -615,7 +801,7 @@ fn flag(node: DomNode<'_>) -> Result<bool, WireError> {
 }
 
 /// A string of at most `max` bytes; symbols and references are not text here.
-fn text(node: DomNode<'_>, max: usize) -> Result<&str, WireError> {
+pub(crate) fn text(node: DomNode<'_>, max: usize) -> Result<&str, WireError> {
     if node.dom_type() != Some(DomType::String) {
         return Err(WireError::Malformed);
     }
@@ -632,14 +818,17 @@ fn octet_slice(node: DomNode<'_>) -> Result<&[u8], WireError> {
 }
 
 /// A byte value of exactly `N` bytes.
-fn octets<const N: usize>(node: DomNode<'_>) -> Result<[u8; N], WireError> {
+pub(crate) fn octets<const N: usize>(node: DomNode<'_>) -> Result<[u8; N], WireError> {
     octet_slice(node)?
         .try_into()
         .map_err(|_| WireError::Malformed)
 }
 
 /// The items of a list of at most `max` items; a longer one is too large.
-fn list(node: DomNode<'_>, max: usize) -> Result<impl Iterator<Item = DomNode<'_>>, WireError> {
+pub(crate) fn list(
+    node: DomNode<'_>,
+    max: usize,
+) -> Result<impl Iterator<Item = DomNode<'_>>, WireError> {
     // `[..] / [..]` is a table with several rows, not a list.
     if node.dom_type() != Some(DomType::Array) || node.array_dims() > 1 {
         return Err(WireError::Malformed);
@@ -666,11 +855,114 @@ fn read_refs(node: DomNode<'_>) -> Result<Vec<MessageRef>, WireError> {
         .collect()
 }
 
+/// The `limit` of a request: absent = `max`, 0 is malformed, larger ones are cut to `max`.
+fn limit(doc: &DomDoc, max: usize) -> Result<u32, WireError> {
+    let max = u32::try_from(max).unwrap_or(u32::MAX);
+    match optional(doc.get("limit")) {
+        None => Ok(max),
+        Some(node) => match uint(node, u64::MAX)? {
+            0 => Err(WireError::Malformed),
+            limit => Ok(u32::try_from(limit).unwrap_or(u32::MAX).min(max)),
+        },
+    }
+}
+
+/// One change record. Every record has the same entries in the same order, so `b` is `null`
+/// for a deletion and for an edit sent without its body, and `qk` is always a list.
+fn write_change(w: &mut Writer, record: &ChangeRecord) -> bovnar::Result<()> {
+    w.emit(Event::StructStart, EmitSpec::NONE)?;
+    w.write_uint("q", record.q, 64, Base::DECIMAL)?;
+    w.write_string(
+        "t",
+        match record.what {
+            ChangeWhat::Edit { .. } => "edit",
+            ChangeWhat::Delete => "del",
+        },
+    )?;
+    w.begin_struct("m")?;
+    w.write_octets("k", &record.m.k)?;
+    write_time(w, "ts", record.m.ts)?;
+    w.end_struct()?;
+    write_time(w, "at", record.at)?;
+    w.write_string("by", &record.by)?;
+    w.write_uint("rev", record.rev.into(), 32, Base::DECIMAL)?;
+    begin_list(w, "qk")?;
+    for key in record.qk.iter().take(MAX_QUOTE_KEYS) {
+        write_octets_item(w, key)?;
+    }
+    w.end_array_row()?;
+    match &record.what {
+        ChangeWhat::Edit { body: Some(body) } => w.write_string("b", &carryable(body))?,
+        _ => w.write_null("b")?,
+    }
+    w.emit(Event::StructEnd, EmitSpec::NONE)
+}
+
+fn read_change(node: DomNode<'_>) -> Result<ChangeRecord, WireError> {
+    let reference = required(node.get("m"))?;
+    let by = text(required(node.get("by"))?, MAX_CERT_HASH)?;
+    if by.is_empty() || !by.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WireError::Malformed);
+    }
+    let body = optional(node.get("b"))
+        .map(|b| text(b, MAX_BODY).map(str::to_owned))
+        .transpose()?;
+    let what = match text(required(node.get("t"))?, MAX_KIND)? {
+        "edit" => ChangeWhat::Edit { body },
+        "del" if body.is_none() => ChangeWhat::Delete,
+        _ => return Err(WireError::Malformed),
+    };
+    Ok(ChangeRecord {
+        q: uint(required(node.get("q"))?, u64::MAX)?,
+        what,
+        m: MessageRef {
+            k: octets(required(reference.get("k"))?)?,
+            ts: time(required(reference.get("ts"))?)?,
+        },
+        at: time(required(node.get("at"))?)?,
+        by: by.to_owned(),
+        rev: match uint(required(node.get("rev"))?, u32::MAX.into())? {
+            0 => return Err(WireError::Malformed),
+            rev => rev as u32,
+        },
+        qk: match optional(node.get("qk")) {
+            Some(keys) => list(keys, MAX_QUOTE_KEYS)?
+                .map(octets)
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        },
+    })
+}
+
+fn read_hit(node: DomNode<'_>) -> Result<Hit, WireError> {
+    let reference = required(node.get("m"))?;
+    let is_hex = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
+    Ok(Hit {
+        m: MessageRef {
+            k: octets(required(reference.get("k"))?)?,
+            ts: time(required(reference.get("ts"))?)?,
+        },
+        n: text(required(node.get("n"))?, MAX_NAME)?.to_owned(),
+        h: match optional(node.get("h")) {
+            Some(h) => match text(h, MAX_CERT_HASH)? {
+                h if is_hex(h) => Some(h.to_owned()),
+                _ => return Err(WireError::Malformed),
+            },
+            None => None,
+        },
+        s: text(required(node.get("s"))?, MAX_EXCERPT)?.to_owned(),
+    })
+}
+
 fn read_message(node: DomNode<'_>) -> Result<Message, WireError> {
     let edited = match optional(node.get("e")) {
         Some(edited) => Some(Edited {
             at: time(required(edited.get("at"))?)?,
             k: octets(required(edited.get("k"))?)?,
+            rev: match optional(edited.get("rev")) {
+                Some(rev) => uint(rev, u32::MAX.into())? as u32,
+                None => 1,
+            },
         }),
         None => None,
     };

@@ -314,6 +314,9 @@ fn a_locked_channel_stays_locked_and_gets_no_challenge_before_the_floor() {
 fn the_size_cap_removes_the_oldest_messages_of_the_whole_database() {
     let mut cfg = limits(0, 0, 0);
     cfg.max_database_mb = 16;
+    // The counts below assume the message size without a search index, which roughly
+    // doubles it for these bodies.
+    cfg.search = false;
     let cap = cfg.max_database_bytes().expect("cap");
     let now = START + 40 * DAY;
     let mut core = Core::new(cfg, Vec::new(), Store::in_memory().expect("store"), now);

@@ -23,7 +23,7 @@ use super::{
 };
 use crate::history::hash::{Content, content_hash, text_key, variants};
 use crate::history::proof::{self, Nonce};
-use crate::history::store::{Gap, Origin, Record};
+use crate::history::store::{Backfilled, Gap, Origin, Record};
 use crate::history::wire::{self, Hash, MAX_MESSAGES, Packet, WireMessage};
 
 /// Mumcord's clock tolerance: a gap starts this much before the bot was last live, and equal
@@ -805,7 +805,10 @@ impl Core {
         accepted.sort_by_key(|(hash, record)| (record.sent_at, *hash));
         for (_, record) in &accepted {
             match self.store.insert_backfilled(record, &origin, now) {
-                Ok(()) => job.added = job.added.saturating_add(1),
+                Ok(Backfilled::Stored) => job.added = job.added.saturating_add(1),
+                // Deleted messages never come back (FR-7.64); counted, as dropped ones are.
+                Ok(Backfilled::Deleted) => job.dropped = job.dropped.saturating_add(1),
+                Ok(Backfilled::Duplicate) => {}
                 Err(error) => tracing::warn!(%error, "history: storing a message failed"),
             }
         }

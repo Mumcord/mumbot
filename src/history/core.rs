@@ -31,6 +31,7 @@ use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 use super::config::HistoryConfig;
 use super::hash::{Content, content_hash};
 use super::images;
+use super::msgedit;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use super::store::{Record, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
@@ -39,10 +40,15 @@ use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
 
 mod backfill;
+mod changes;
 mod fast;
+mod search;
+mod slow;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
 pub use fast::{FastReply, HIST2_FEATURE};
+pub use search::{QueryError, excerpt, terms};
+pub use slow::DATA_ID as DATA_ID2;
 
 /// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
 /// answers reach down to the floor of its config instead (FR-7.3).
@@ -84,6 +90,13 @@ impl Bucket {
         }
     }
 
+    /// Whether the bucket has refilled by `now`: it then behaves exactly like a new one, so
+    /// forgetting it loses nothing.
+    fn is_full(&self, now: i64) -> bool {
+        let elapsed = now.saturating_sub(self.at).max(0) as f64 / 1000.0;
+        self.tokens + elapsed * self.rate >= self.burst
+    }
+
     fn take(&mut self, now: i64) -> bool {
         let elapsed = now.saturating_sub(self.at).max(0) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
@@ -100,25 +113,34 @@ impl Bucket {
 /// Outgoing packets, one queue per receiver list, served round robin.
 #[derive(Default)]
 struct Outbox {
-    queues: VecDeque<(Vec<u32>, VecDeque<Vec<u8>>)>,
+    queues: VecDeque<(Vec<u32>, VecDeque<Outgoing>)>,
 }
+
+/// One queued packet: its plugin data id and bytes.
+type Outgoing = (&'static str, Vec<u8>);
 
 impl Outbox {
     fn push(&mut self, to: Vec<u32>, packet: &Packet) {
-        let data = wire::encode(packet);
+        self.push_data(to, DATA_ID, wire::encode(packet));
+    }
+
+    /// Queues plugin data of any history data id (v1 and the slow carrier share the pace).
+    fn push_data(&mut self, to: Vec<u32>, data_id: &'static str, data: Vec<u8>) {
         match self.queues.iter_mut().find(|(t, _)| *t == to) {
-            Some((_, queue)) => queue.push_back(data),
-            None => self.queues.push_back((to, VecDeque::from([data]))),
+            Some((_, queue)) => queue.push_back((data_id, data)),
+            None => self
+                .queues
+                .push_back((to, VecDeque::from([(data_id, data)]))),
         }
     }
 
-    fn pop(&mut self) -> Option<(Vec<u32>, Vec<u8>)> {
+    fn pop(&mut self) -> Option<(Vec<u32>, &'static str, Vec<u8>)> {
         let (to, mut queue) = self.queues.pop_front()?;
-        let data = queue.pop_front()?;
+        let (data_id, data) = queue.pop_front()?;
         if !queue.is_empty() {
             self.queues.push_back((to.clone(), queue));
         }
-        Some((to, data))
+        Some((to, data_id, data))
     }
 
     fn forget(&mut self, session: u32) {
@@ -136,6 +158,10 @@ struct Peer {
     fast_budget: Bucket,
     /// The person's hello lists `hist2` and `p2p`: a Mumcord that may ask over the fast link.
     fast_capable: bool,
+    /// The person's hello lists `hist2`: it may ask on the slow carrier (FR-7.56).
+    hist2: bool,
+    /// Searches on the fast link (FR-7.55).
+    search_budget: Bucket,
 }
 
 struct Serve {
@@ -179,10 +205,21 @@ pub struct Core {
     backfill: backfill::Backfill,
     /// The holder side of the fast link (spec 07, FR-7.20 … FR-7.27).
     fast: fast::Serving,
+    /// The slow carrier (FR-7.56).
+    slow: slow::Slow,
+    /// Change notices (Mumcord spec 21).
+    notices: changes::Notices,
+    /// When the next background step of the search index fill is due, and whether it is
+    /// complete (FR-7.53).
+    fill_at: i64,
+    fill_done: bool,
 }
 
 impl Core {
     pub fn new(config: HistoryConfig, tokens: Vec<String>, store: Store, now: i64) -> Self {
+        if let Err(error) = store.set_search(config.search) {
+            tracing::warn!(%error, "history: setting up the search index failed");
+        }
         Self {
             config,
             tokens,
@@ -197,6 +234,10 @@ impl Core {
             pacing: Bucket::new(SEND_RATE, SEND_BURST, now),
             backfill: backfill::Backfill::default(),
             fast: fast::Serving::default(),
+            slow: slow::Slow::default(),
+            notices: changes::Notices::default(),
+            fill_at: now,
+            fill_done: false,
         }
     }
 
@@ -254,10 +295,20 @@ impl Core {
                     self.on_packet(sender, &data.data, now);
                 }
             }
+            Event::PluginData(data) if data.data_id == slow::DATA_ID => {
+                if let Some(sender) = data.sender {
+                    self.on_packet2(sender, &data.data, now);
+                }
+            }
+            Event::PluginData(data) if data.data_id == msgedit::DATA_ID => {
+                if let Some(sender) = data.sender {
+                    self.on_notice(sender, &data.data, now);
+                }
+            }
             Event::PluginData(data) if data.data_id == HELLO_ID => {
                 if let Some(peer) = data.sender.and_then(|s| self.peers.get_mut(&s)) {
-                    peer.fast_capable = hello_lists(&data.data, HIST2_FEATURE)
-                        && hello_lists(&data.data, P2P_FEATURE);
+                    peer.hist2 = hello_lists(&data.data, HIST2_FEATURE);
+                    peer.fast_capable = peer.hist2 && hello_lists(&data.data, P2P_FEATURE);
                 }
             }
             // Sessions are only valid per connection; the next login describes everyone again.
@@ -271,6 +322,8 @@ impl Core {
                 self.outbox = Outbox::default();
                 self.backfill = backfill::Backfill::default();
                 self.fast = fast::Serving::default();
+                self.slow = slow::Slow::default();
+                self.notices = changes::Notices::default();
             }
             _ => {}
         }
@@ -283,6 +336,8 @@ impl Core {
             budget: Bucket::new(PEER_RATE, PEER_BURST, now),
             fast_budget: Bucket::new(fast::RATE, fast::BURST, now),
             fast_capable: false,
+            hist2: false,
+            search_budget: Bucket::new(search::SEARCH_RATE, search::SEARCH_BURST, now),
         });
         peer.inside = user.channel_id;
         let channels: HashSet<u32> = std::iter::once(user.channel_id)
@@ -320,6 +375,8 @@ impl Core {
         self.challenges.retain(|c| c.requester != session);
         self.outbox.forget(session);
         self.fast.left(session);
+        self.slow.left(session);
+        self.notices.left(session);
         self.holder_left(session, now);
     }
 
@@ -356,7 +413,12 @@ impl Core {
         let before = self.config.retention_ms().map(|keep| now - keep);
         match self.store.prune(before, self.config.max_messages()) {
             Ok(0) => {}
-            Ok(deleted) => tracing::info!(deleted, "history: retention removed old messages"),
+            Ok(deleted) => {
+                tracing::info!(deleted, "history: retention removed old messages");
+                if let Err(error) = self.store.optimize_index() {
+                    tracing::warn!(%error, "history: compacting the search index failed");
+                }
+            }
             Err(error) => tracing::warn!(%error, "history: applying the retention failed"),
         }
         if let Some(cap) = self.config.max_database_bytes() {
@@ -369,6 +431,15 @@ impl Core {
                 ),
                 Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
             }
+        }
+        let retention_before = self.config.retention_ms().map(|keep| now - keep);
+        match self
+            .store
+            .prune_changes(now, retention_before, self.config.unconfirmed_before(now))
+        {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "history: pruned the change log"),
+            Err(error) => tracing::warn!(%error, "history: pruning the change log failed"),
         }
         match self.store.collect_garbage() {
             Ok(0) => {}
@@ -399,11 +470,12 @@ impl Core {
             );
         }
         self.fast.expire(now);
+        self.fill_search(now);
         self.backfill_tick(now);
     }
 
     /// Packets due now, paced below the server's limit, as (receivers, data).
-    pub fn take_outgoing(&mut self, now: i64) -> Vec<(Vec<u32>, Vec<u8>)> {
+    pub fn take_outgoing(&mut self, now: i64) -> Vec<(Vec<u32>, &'static str, Vec<u8>)> {
         let mut out = Vec::new();
         while !self.outbox.queues.is_empty() && self.pacing.take(now) {
             out.extend(self.outbox.pop());

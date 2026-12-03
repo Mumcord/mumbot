@@ -17,7 +17,9 @@ pub mod core;
 pub mod hash;
 pub mod images;
 pub mod link;
+pub mod msgedit;
 pub mod proof;
+pub mod slices;
 pub mod store;
 pub mod v2;
 pub mod wire;
@@ -54,9 +56,8 @@ const SHUTDOWN_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 pub trait HistoryLink {
     /// The connection's current state; `None` while the bot is not connected.
     fn state(&self) -> impl Future<Output = Option<ServerState>> + Send;
-    /// Sends history sync plugin data.
-    fn send(&self, receivers: &[u32], data: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
-    /// Sends plugin data with another id (the fast link's signalling).
+    /// Sends plugin data: history sync (v1 and the slow carrier of v2) and the fast link's
+    /// signalling.
     fn send_plugin(
         &self,
         receivers: &[u32],
@@ -248,8 +249,8 @@ pub async fn run<L: HistoryLink>(
                         tracing::warn!(%error, "history: asking for the own permissions failed");
                     }
                 }
-                for (receivers, data) in outgoing {
-                    if let Err(error) = link.send(&receivers, data).await {
+                for (receivers, data_id, data) in outgoing {
+                    if let Err(error) = link.send_plugin(&receivers, data_id, data).await {
                         tracing::warn!(%error, "history: plugin data not sent");
                     }
                 }
@@ -426,6 +427,11 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
             days(config.read_back_days)
         )
     };
+    let search = if config.search {
+        " Mumcord users can search the recorded messages of channels they are in."
+    } else {
+        ""
+    };
     let backfill = if config.backfill {
         " After downtime the bot asks Mumcord users who share their history for the messages it \
          missed in these channels."
@@ -434,8 +440,9 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
     };
     format!(
         "<b>History bot</b><br>This bot records the chat of {which}, so Mumcord users can load \
-         messages from before they joined (history sync). {kept}{pictures}{read} Private messages and \
-         voice are never recorded.{backfill}"
+         messages from before they joined (history sync). {kept}{pictures}{read}{search} Private \
+         messages and voice are never recorded. Messages their authors delete are removed from \
+         the record; people who already saw them keep them.{backfill}"
     )
 }
 

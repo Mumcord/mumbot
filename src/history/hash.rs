@@ -121,6 +121,18 @@ fn digest(parts: &[&[u8]]) -> Hash {
 /// The text of a message body: tags removed, common entities decoded, whitespace
 /// collapsed. Bodies without text (e.g. only an image) use the whole markup instead.
 pub fn normalize(body: &str) -> String {
+    let text = plain_text(body);
+    if text.is_empty() {
+        collapse(body)
+    } else {
+        text
+    }
+}
+
+/// The plain text of a body as the search index holds it (spec 07 FR-7.52, Mumcord's
+/// `plain_text`): the normalization without the markup fallback, so a body with only a
+/// picture has no text and markup is never searched.
+pub fn plain_text(body: &str) -> String {
     let mut text = String::with_capacity(body.len());
     let mut in_tag = false;
     for c in body.chars() {
@@ -141,12 +153,7 @@ pub fn normalize(body: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&amp;", "&");
-    let collapsed = collapse(&text);
-    if collapsed.is_empty() {
-        collapse(body)
-    } else {
-        collapsed
-    }
+    collapse(&text)
 }
 
 fn collapse(text: &str) -> String {

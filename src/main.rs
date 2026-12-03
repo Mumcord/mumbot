@@ -170,6 +170,10 @@ async fn main() -> Result<()> {
             (config, ModuleChoice::List(chosen))
         }
         #[cfg(feature = "tester")]
+        Command::Test(cli::Command::History(command)) if command.offline() => {
+            return cli::history::run_offline(command);
+        }
+        #[cfg(feature = "tester")]
         Command::Test(command) => {
             let hold = Duration::from_secs(cli.hold);
             let settings = voice_settings(&cli.voice, None, VoiceConfig::default())?;

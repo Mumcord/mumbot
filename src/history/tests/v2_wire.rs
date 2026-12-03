@@ -32,7 +32,11 @@ fn full() -> Message {
         b: "<p>line one\nline\ttwo</p> \"quoted\" \\ ünï".into(),
         k: Some("0123456789abcdef".into()),
         second_hand: true,
-        edited: Some(Edited { at: TS + 5, k: KEY }),
+        edited: Some(Edited {
+            at: TS + 5,
+            k: KEY,
+            rev: 3,
+        }),
     }
 }
 
@@ -241,7 +245,11 @@ fn unknown_entries_are_ignored() {
                 messages: vec![Message {
                     ts: 5,
                     second_hand: true,
-                    edited: Some(Edited { at: 9, k: KEY }),
+                    edited: Some(Edited {
+                        at: 9,
+                        k: KEY,
+                        rev: 1
+                    }),
                     ..plain("hi")
                 }],
             },
@@ -253,12 +261,7 @@ fn unknown_entries_are_ignored() {
 
 #[test]
 fn requests_this_client_does_not_serve_are_unsupported() {
-    for document in [
-        r#".v = 1; .t = "search"; .c = 1; .q = "hello"; .limit = 50;"#,
-        r#".v = 1; .t = "changes"; .c = 1; .since = {.e = "ab"; .q = 4;}; .limit = 1000;"#,
-        r#".v = 1; .t = "later-addition";"#,
-        r#".v = 1; .t = "";"#,
-    ] {
+    for document in [r#".v = 1; .t = "later-addition";"#, r#".v = 1; .t = "";"#] {
         assert_eq!(
             decode_request(&text_doc(document)),
             Ok(Request::Unsupported),
@@ -662,8 +665,12 @@ fn many_messages_are_split_into_frames() {
     let messages: Vec<_> = (0..MAX_LIST)
         .map(|index| Message {
             ts: TS + index as i64,
-            edited: (index % 3 == 0).then_some(Edited { at: TS, k: KEY }),
-            h: (index % 2 == 0).then(|| "ab".repeat(20)),
+            edited: (index % 3 == 0).then_some(Edited {
+                at: TS,
+                k: KEY,
+                rev: 1,
+            }),
+            h: index.is_multiple_of(2).then(|| "ab".repeat(20)),
             ..plain(&"b".repeat(MAX_BODY))
         })
         .collect();
@@ -715,6 +722,7 @@ fn a_record_never_outgrows_the_room_kept_for_it() {
             edited: Some(Edited {
                 at: i64::MAX,
                 k: KEY,
+                rev: u32::MAX,
             }),
             ts: i64::MAX,
         };
@@ -816,6 +824,219 @@ fn frames_carry_their_length() {
         Err(WireError::TooLarge)
     );
     assert_eq!(frame_len([0xff; 4]), Err(WireError::TooLarge));
+}
+
+fn hit(index: usize, excerpt: &str) -> Hit {
+    Hit {
+        m: reference(index),
+        n: "Alice".into(),
+        h: index.is_multiple_of(2).then(|| "ab".repeat(20)),
+        s: excerpt.into(),
+    }
+}
+
+#[test]
+fn a_search_and_its_hits_survive_the_round_trip() {
+    request_roundtrip(Request::Search {
+        channel: 4,
+        query: "über pizza 東京".into(),
+        before: Some(TS),
+        limit: 20,
+    });
+    request_roundtrip(Request::Search {
+        channel: 4,
+        query: "pizza".into(),
+        before: None,
+        limit: MAX_HITS as u32,
+    });
+    answer_roundtrip(Answer::Hits {
+        more: true,
+        hits: (0..MAX_HITS)
+            .map(|i| hit(i, "… a \"pizza\" <b>night</b> …"))
+            .collect(),
+    });
+    answer_roundtrip(Answer::Hits {
+        more: false,
+        hits: Vec::new(),
+    });
+}
+
+#[test]
+fn a_search_limit_is_cut_and_a_query_is_checked() {
+    let search = |query: &str, limit: u64| {
+        doc(|w| {
+            w.write_uint("v", 1, 8, Base::DECIMAL)?;
+            w.write_string("t", "search")?;
+            w.write_uint("c", 1, 32, Base::DECIMAL)?;
+            w.write_string("q", query)?;
+            w.write_uint("limit", limit, 32, Base::DECIMAL)
+        })
+    };
+    assert!(matches!(
+        decode_request(&search("pizza", 999)),
+        Ok(Request::Search { limit: 50, .. })
+    ));
+    assert_eq!(
+        decode_request(&search("pizza", 0)),
+        Err(WireError::Malformed)
+    );
+    assert_eq!(decode_request(&search("  ", 5)), Err(WireError::Malformed));
+    assert_eq!(
+        decode_request(&search(&"x".repeat(MAX_QUERY + 1), 5)),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn hits_over_their_limits_are_refused() {
+    let long = Answer::Hits {
+        more: false,
+        hits: vec![hit(1, &"s".repeat(MAX_EXCERPT + 1))],
+    };
+    assert_eq!(
+        decode_answer(&encode_answer(&long, true)),
+        Err(WireError::Malformed)
+    );
+    let many = Answer::Hits {
+        more: false,
+        hits: (0..=MAX_HITS).map(|i| hit(i, "x")).collect(),
+    };
+    assert_eq!(
+        decode_answer(&encode_answer(&many, true)),
+        Err(WireError::TooLarge)
+    );
+    let bad_cert = Answer::Hits {
+        more: false,
+        hits: vec![Hit {
+            h: Some("not hex".into()),
+            ..hit(1, "x")
+        }],
+    };
+    assert_eq!(
+        decode_answer(&encode_answer(&bad_cert, true)),
+        Err(WireError::Malformed)
+    );
+}
+
+fn record(q: u64, what: ChangeWhat) -> ChangeRecord {
+    ChangeRecord {
+        q,
+        what,
+        m: reference(q as usize),
+        at: TS + 100,
+        by: "ab".repeat(20),
+        rev: 2,
+        qk: vec![[4; 16], [5; 16]],
+    }
+}
+
+#[test]
+fn a_changes_request_and_its_records_survive_the_round_trip() {
+    request_roundtrip(Request::Changes {
+        channel: 3,
+        since: Some((u64::MAX >> 1, 17)),
+        limit: 100,
+    });
+    request_roundtrip(Request::Changes {
+        channel: 3,
+        since: None,
+        limit: MAX_CHANGES as u32,
+    });
+    answer_roundtrip(Answer::Changes {
+        epoch: 99,
+        next: 4,
+        more: true,
+        reset: false,
+        records: vec![
+            record(1, ChangeWhat::Delete),
+            record(
+                2,
+                ChangeWhat::Edit {
+                    body: Some("<b>new</b> text".into()),
+                },
+            ),
+            ChangeRecord {
+                qk: Vec::new(),
+                ..record(3, ChangeWhat::Edit { body: None })
+            },
+        ],
+    });
+    answer_roundtrip(Answer::Changes {
+        epoch: 1,
+        next: 1,
+        more: false,
+        reset: true,
+        records: Vec::new(),
+    });
+}
+
+#[test]
+fn change_records_are_validated() {
+    let bad = |record: ChangeRecord| {
+        let answer = Answer::Changes {
+            epoch: 1,
+            next: 2,
+            more: false,
+            reset: false,
+            records: vec![record],
+        };
+        decode_answer(&encode_answer(&answer, true))
+    };
+    assert_eq!(
+        bad(ChangeRecord {
+            by: "not hex".into(),
+            ..record(1, ChangeWhat::Delete)
+        }),
+        Err(WireError::Malformed)
+    );
+    assert_eq!(
+        bad(ChangeRecord {
+            rev: 0,
+            ..record(1, ChangeWhat::Delete)
+        }),
+        Err(WireError::Malformed)
+    );
+    let many = Answer::Changes {
+        epoch: 1,
+        next: 2,
+        more: false,
+        reset: false,
+        records: (0..=MAX_CHANGES as u64)
+            .map(|q| record(q, ChangeWhat::Delete))
+            .collect(),
+    };
+    assert!(decode_answer(&encode_answer(&many, true)).is_err());
+}
+
+#[test]
+fn an_edit_mark_without_a_revision_reads_as_the_first() {
+    let doc = doc(|w| {
+        w.write_uint("v", 1, 8, Base::DECIMAL)?;
+        w.write_string("t", "msgs")?;
+        w.write_bool("last", true)?;
+        begin_list(w, "m")?;
+        w.emit(Event::StructStart, EmitSpec::NONE)?;
+        w.write_uint("ts", 5, 64, Base::DECIMAL)?;
+        w.write_string("n", "A")?;
+        w.write_null("h")?;
+        w.write_string("b", "x")?;
+        w.write_null("k")?;
+        w.write_uint("src", 0, 8, Base::DECIMAL)?;
+        w.begin_struct("e")?;
+        w.write_uint("at", 6, 64, Base::DECIMAL)?;
+        w.write_octets("k", &KEY)?;
+        w.end_struct()?;
+        w.emit(Event::StructEnd, EmitSpec::NONE)?;
+        w.end_array_row()
+    });
+    let Ok(AnswerFrame {
+        answer: Answer::Msgs { messages },
+        ..
+    }) = decode_answer(&doc)
+    else {
+        panic!("one message expected");
+    };
+    assert_eq!(messages[0].edited.map(|e| e.rev), Some(1));
 }
 
 /// The documents and keys Mumcord's own code wrote (`v2_fixtures.txt`), by name.
@@ -1009,5 +1230,238 @@ fn reference_keys_match_mumcords_ref_key() {
             body,
         };
         assert_eq!(ref_key(&content).to_vec(), fixture(name), "{name}");
+    }
+}
+
+fn fixture_hit(k: RefKey, ts: i64, n: &str, h: Option<String>, s: &str) -> Hit {
+    Hit {
+        m: MessageRef { k, ts },
+        n: n.into(),
+        h,
+        s: s.into(),
+    }
+}
+
+fn second_key() -> RefKey {
+    let mut k = KEY;
+    k[0] = 1;
+    k
+}
+
+#[test]
+fn search_and_changes_requests_match_mumcords_encoder_byte_for_byte() {
+    for (name, request) in [
+        (
+            "req_search",
+            Request::Search {
+                channel: 3,
+                query: "hello wörld \"a\" OR b*".into(),
+                before: Some(TS),
+                limit: 50,
+            },
+        ),
+        (
+            "req_search_plain",
+            Request::Search {
+                channel: 0,
+                query: "hello".into(),
+                before: None,
+                limit: 20,
+            },
+        ),
+        (
+            "req_changes",
+            Request::Changes {
+                channel: 3,
+                since: Some((0x0123_4567_89ab_cdef, 7)),
+                limit: 1000,
+            },
+        ),
+        (
+            "req_changes_start",
+            Request::Changes {
+                channel: 3,
+                since: None,
+                limit: 100,
+            },
+        ),
+    ] {
+        let bytes = fixture(name);
+        assert_eq!(encode_request(&request), bytes, "{name}");
+        assert_eq!(decode_request(&bytes), Ok(request), "{name}");
+    }
+}
+
+#[test]
+fn hits_changes_and_edited_messages_match_mumcords_encoder_byte_for_byte() {
+    let hits = Answer::Hits {
+        more: true,
+        hits: vec![
+            fixture_hit(
+                KEY,
+                TS,
+                "Alice",
+                Some("ab".repeat(20)),
+                "…say \"hello\" \\ wörld…",
+            ),
+            fixture_hit(second_key(), TS - 1, "Bob", None, "hello"),
+        ],
+    };
+    let changes = Answer::Changes {
+        epoch: 0x0123_4567_89ab_cdef,
+        next: 9,
+        more: false,
+        reset: true,
+        records: vec![
+            ChangeRecord {
+                q: 4,
+                what: ChangeWhat::Edit {
+                    body: Some("<p>new \"text\"</p>".into()),
+                },
+                m: MessageRef { k: KEY, ts: TS },
+                at: TS + 60_000,
+                by: "ab".repeat(20),
+                rev: 2,
+                qk: vec![[1; 16], [2; 16]],
+            },
+            ChangeRecord {
+                q: 6,
+                what: ChangeWhat::Edit { body: None },
+                m: MessageRef {
+                    k: second_key(),
+                    ts: TS - 86_400_000,
+                },
+                at: TS + 1,
+                by: "cd".repeat(20),
+                rev: 1,
+                qk: Vec::new(),
+            },
+            ChangeRecord {
+                q: 8,
+                what: ChangeWhat::Delete,
+                m: MessageRef { k: KEY, ts: TS + 5 },
+                at: TS + 120_000,
+                by: "ab".repeat(20),
+                rev: 1,
+                qk: vec![[3; 16]],
+            },
+        ],
+    };
+    for (name, answer) in [
+        ("ans_hits", hits),
+        (
+            "ans_hits_empty",
+            Answer::Hits {
+                more: false,
+                hits: Vec::new(),
+            },
+        ),
+        ("ans_changes", changes),
+        (
+            "ans_changes_empty",
+            Answer::Changes {
+                epoch: 5,
+                next: 1,
+                more: false,
+                reset: false,
+                records: Vec::new(),
+            },
+        ),
+    ] {
+        let bytes = fixture(name);
+        assert_eq!(encode_answer(&answer, true), bytes, "{name}");
+        assert_eq!(
+            decode_answer(&bytes),
+            Ok(AnswerFrame { answer, last: true }),
+            "{name}"
+        );
+    }
+    let edited = Message {
+        ts: TS,
+        n: "Alice".into(),
+        h: Some("ab".repeat(20)),
+        b: "<p>edited</p>".into(),
+        k: None,
+        second_hand: false,
+        edited: Some(Edited {
+            at: TS + 60_000,
+            k: KEY,
+            rev: 3,
+        }),
+    };
+    assert_eq!(
+        encode_messages(std::slice::from_ref(&edited)),
+        vec![fixture("ans_msgs_edited_0")]
+    );
+}
+
+#[test]
+fn slow_carrier_slices_match_mumcords_encoder_byte_for_byte() {
+    use crate::history::core::DATA_ID2;
+    use crate::history::slices::{Assembled, Slicing};
+    assert_eq!(DATA_ID2, "mumcord.history2");
+    let slow = Slicing {
+        version: 2,
+        max_document: 64 * 1024,
+    };
+    let many = Answer::Hits {
+        more: false,
+        hits: (0..20)
+            .map(|i| fixture_hit(KEY, TS - i, &format!("Person {i}"), None, &"x".repeat(150)))
+            .collect(),
+    };
+    let packets = slow.packets(5, &encode_answer(&many, true));
+    assert!(packets.len() > 1);
+    let mut assembler = slow.assembler();
+    for (i, packet) in packets.iter().enumerate() {
+        assert_eq!(packet, &fixture(&format!("slow_hits_{i}")), "slice {i}");
+        let slice = slow.decode_packet(packet).expect("slice");
+        if let Assembled::Document(document) = assembler.push(1, slice) {
+            assert_eq!(decode_answer(&document).map(|f| f.answer), Ok(many.clone()));
+        }
+    }
+    let request = Request::Search {
+        channel: 3,
+        query: "hello".into(),
+        before: None,
+        limit: 20,
+    };
+    assert_eq!(
+        slow.packets(9, &encode_request(&request)),
+        vec![fixture("slow_req_search_0")]
+    );
+}
+
+#[test]
+fn change_notices_match_mumcords_encoder_byte_for_byte() {
+    use crate::history::msgedit::{self, Change, Notice};
+    let edit = Notice {
+        change: Change::Edit {
+            body: "<b>new</b> text".into(),
+        },
+        channel: Some("Lobby/Team 1".into()),
+        message: MessageRef { k: KEY, ts: TS },
+        now: TS + 93_000,
+        at: TS + 92_000,
+        rev: 3,
+        quote_keys: vec![[1; 16], [2; 16]],
+    };
+    let del = Notice {
+        change: Change::Delete,
+        channel: Some("Lobby".into()),
+        message: MessageRef { k: KEY, ts: TS },
+        now: TS + 93_000,
+        at: TS + 93_000,
+        rev: 1,
+        quote_keys: Vec::new(),
+    };
+    for (name, notice) in [("notice_edit", edit), ("notice_del", del)] {
+        let document = fixture(name);
+        assert_eq!(msgedit::encode(&notice).as_ref(), Some(&document), "{name}");
+        assert_eq!(msgedit::decode(&document), Ok(notice), "{name}");
+        assert_eq!(
+            msgedit::packets(5, &document),
+            vec![fixture(&format!("{name}_packet_0"))]
+        );
     }
 }
