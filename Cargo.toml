@@ -12,7 +12,7 @@ publish = false
 # Published by the Mumcord client project; a minor bump (by hand or Dependabot) must pass the
 # live tests. mumcord-codec (Opus without device I/O, so static builds need no ALSA) gives the
 # bots' voice the same codec settings as the client.
-mumble-client-protocol = "0.2.1"
+mumble-client-protocol = "0.3.0"
 mumcord-codec = ">=0.9, <0.10"
 bytes = "1"
 hound = { version = "3.5", optional = true }
@@ -36,7 +36,7 @@ ring = "0.17"
 # From git, pinned to an exact commit of Mumcord's train/0.11.0 branch: the first version with the
 # relay use `hist` (history sync v2) is not on crates.io yet. Switch to the crates.io release
 # after Mumcord 0.11.0 (and remove the allow-git entry in deny.toml with it).
-mumcord-p2p = { git = "https://github.com/Mumcord/mumcord", rev = "a8f831ca437bf1642d40948f4bdd44f780a42297", version = "0.10.1" }
+mumcord-p2p = { git = "https://github.com/Mumcord/mumcord", rev = "5c3db9e3f613d854d389c5aa26b2898d9e9b85e4", version = "0.10.1" }
 # History sync v2 documents (spec 07, FR-7.20): the same Bovnar version Mumcord encodes with.
 bovnar = "2.2.0"
 # Music module: pure-Rust MP3 decoding (MPL-2.0) that builds statically everywhere, a real-time

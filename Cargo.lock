@@ -1224,9 +1224,9 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "mumble-client-protocol"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90018aef7b9b769082c90de29aea764181b64495f4623d63e42029d4c1dc782a"
+checksum = "4432fbc38fdfed55179bfaf9bce9bfc6c829f242ca1f8b502d761691ace41fda"
 dependencies = [
  "aes",
  "base64",
@@ -1292,7 +1292,7 @@ dependencies = [
 [[package]]
 name = "mumcord-p2p"
 version = "0.10.1"
-source = "git+https://github.com/Mumcord/mumcord?rev=a8f831ca437bf1642d40948f4bdd44f780a42297#a8f831ca437bf1642d40948f4bdd44f780a42297"
+source = "git+https://github.com/Mumcord/mumcord?rev=5c3db9e3f613d854d389c5aa26b2898d9e9b85e4#5c3db9e3f613d854d389c5aa26b2898d9e9b85e4"
 dependencies = [
  "bovnar",
  "bytes",
