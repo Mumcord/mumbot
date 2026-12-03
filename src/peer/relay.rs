@@ -110,6 +110,7 @@ fn api_use_name(relay_use: RelayUse) -> &'static str {
         RelayUse::ScreenShare => "screen_share",
         RelayUse::PluginData => "plugin_data",
         RelayUse::Camera => "camera",
+        RelayUse::History => "history",
     }
 }
 
@@ -119,12 +120,13 @@ fn broadcast_use(relay_use: RelayUse) -> Option<&'static str> {
     (relay_use != RelayUse::ScreenShare).then(|| api_use_name(relay_use))
 }
 
-const ALL_USES: [RelayUse; 5] = [
+const ALL_USES: [RelayUse; 6] = [
     RelayUse::Images,
     RelayUse::Files,
     RelayUse::ScreenShare,
     RelayUse::PluginData,
     RelayUse::Camera,
+    RelayUse::History,
 ];
 
 impl Status {

@@ -1044,13 +1044,13 @@ impl<R: RelayApi, L: Link> Peer<R, L> {
 
 /// A token's validity in seconds as it fits the wire.
 /// The kind a viewer needs to hand a token to the right one of a sharer's broadcasts. Only
-/// broadcast uses can be created, so images and files have none.
+/// broadcast uses can be created, so images, files and history have none.
 fn broadcast_kind(kind: RelayUse) -> Option<BroadcastKind> {
     match kind {
         RelayUse::ScreenShare => Some(BroadcastKind::ScreenShare),
         RelayUse::PluginData => Some(BroadcastKind::PluginData),
         RelayUse::Camera => Some(BroadcastKind::Camera),
-        RelayUse::Images | RelayUse::Files => None,
+        RelayUse::Images | RelayUse::Files | RelayUse::History => None,
     }
 }
 

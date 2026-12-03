@@ -188,9 +188,9 @@ dependencies = [
 
 [[package]]
 name = "bovnar"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "383c7c867024f6178db5b66810e9f5b69ef5ea9a35e957d45d1b41286549245c"
+checksum = "252fa366364affe54b204c5ce9c63fe8ca8fe86320a7c7ee8663e1334fcdc4f7"
 dependencies = [
  "cc",
  "num-bigint",
@@ -328,6 +328,12 @@ checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "colorchoice"
@@ -719,6 +725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -999,11 +1015,24 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -1195,9 +1224,9 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "mumble-client-protocol"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8ef1445c60981edb8a9704d3b22c1e90049159a1cc250b56af2973f08586dc5"
+checksum = "90018aef7b9b769082c90de29aea764181b64495f4623d63e42029d4c1dc782a"
 dependencies = [
  "aes",
  "base64",
@@ -1221,6 +1250,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "base64",
+ "bovnar",
  "bytes",
  "clap",
  "hound",
@@ -1261,9 +1291,8 @@ dependencies = [
 
 [[package]]
 name = "mumcord-p2p"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc85fe2eb2f13a3e660f4d825cf9bc81ee67b1e9be4ff7a269505209a8d2ba2e"
+version = "0.10.1"
+source = "git+https://github.com/Mumcord/mumcord?rev=a8f831ca437bf1642d40948f4bdd44f780a42297#a8f831ca437bf1642d40948f4bdd44f780a42297"
 dependencies = [
  "bovnar",
  "bytes",
@@ -1778,6 +1807,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-xml"
@@ -2853,6 +2888,12 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "winapi"

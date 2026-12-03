@@ -32,7 +32,8 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Temporary [patch.crates-io] in Cargo.toml: the Mumcord crates from a branch of the sister project
-# until their release. Remove this entry together with that patch block.
+# Temporary: mumcord-p2p from an exact commit of the sister project's train/0.11.0 branch (history
+# sync v2 needs its relay use `hist`), until Mumcord 0.11.0 is on crates.io. Remove this entry
+# when Cargo.toml switches back to the crates.io release.
 allow-git = ["https://github.com/Mumcord/mumcord"]
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
