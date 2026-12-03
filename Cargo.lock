@@ -1292,8 +1292,9 @@ dependencies = [
 
 [[package]]
 name = "mumcord-p2p"
-version = "0.10.1"
-source = "git+https://github.com/Mumcord/mumcord?rev=add3aef3320a6f97f46d03824946debf47a54d67#add3aef3320a6f97f46d03824946debf47a54d67"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43e97d2460595b79739ddeeeae81c6a9c114ef2a5fcd58fb93059ad4fad45a64"
 dependencies = [
  "bovnar",
  "bytes",
