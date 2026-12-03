@@ -19,6 +19,8 @@ const MIN_DATABASE_MB: u32 = 16;
 const UNLIMITED: u32 = 0;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_REQUESTERS: u8 = 8;
+const DEFAULT_UNCONFIRMED_DELETION_DAYS: u32 = 30;
+const MAX_UNCONFIRMED_DELETION_DAYS: u32 = 365;
 const MAX_MAX_REQUESTERS: u8 = 64;
 /// The `channels` entry that stands for every channel.
 pub const ALL_CHANNELS: &str = "*";
@@ -60,6 +62,13 @@ pub struct HistoryConfig {
     /// Whether messages with inline pictures are recorded, the pictures stored once each.
     #[serde(default = "default_record_images")]
     pub record_images: bool,
+    /// Whether the bot keeps a search index and answers `search` (FR-7.57).
+    #[serde(default = "default_true")]
+    pub search: bool,
+    /// Days a message hidden by a deletion someone other than its author passed on is kept
+    /// before its text is erased without the author's confirmation (Mumcord MB-21.8).
+    #[serde(default = "default_unconfirmed_deletion_days")]
+    pub unconfirmed_deletion_days: u32,
 }
 
 /// The fast links the bot accepts (FR-7.10). The bot never starts a connection itself.
@@ -83,6 +92,14 @@ fn default_max_requesters() -> u8 {
 
 fn default_record_images() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_unconfirmed_deletion_days() -> u32 {
+    DEFAULT_UNCONFIRMED_DELETION_DAYS
 }
 
 fn default_backfill() -> bool {
@@ -127,6 +144,11 @@ impl HistoryConfig {
         if self.max_database_mb != UNLIMITED && self.max_database_mb < MIN_DATABASE_MB {
             bail!("[history] max_database_mb must be 0 (no cap) or at least {MIN_DATABASE_MB}");
         }
+        if !(1..=MAX_UNCONFIRMED_DELETION_DAYS).contains(&self.unconfirmed_deletion_days) {
+            bail!(
+                "[history] unconfirmed_deletion_days must be 1 to {MAX_UNCONFIRMED_DELETION_DAYS}"
+            );
+        }
         if !(1..=MAX_MAX_REQUESTERS).contains(&self.max_requesters) {
             bail!("[history] max_requesters must be 1 to {MAX_MAX_REQUESTERS}");
         }
@@ -151,6 +173,11 @@ impl HistoryConfig {
 
     /// The oldest send time the bot gives anyone at `now` (FR-7.3): the read-back limit when
     /// set, else the retention when limited, else `None`.
+    /// Hidden messages hidden before this time are erased (MB-21.8).
+    pub fn unconfirmed_before(&self, now: i64) -> i64 {
+        now - i64::from(self.unconfirmed_deletion_days) * DAY_MS
+    }
+
     pub fn floor(&self, now: i64) -> Option<i64> {
         days_ms(self.read_back_days)
             .or_else(|| self.retention_ms())

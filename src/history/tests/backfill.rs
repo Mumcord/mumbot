@@ -136,7 +136,7 @@ impl Pair {
             let holder_now = self.now + self.holder_clock;
             self.bot.tick(self.now);
             self.holder.tick(holder_now);
-            for (to, data) in self.bot.take_outgoing(self.now) {
+            for (to, _, data) in self.bot.take_outgoing(self.now) {
                 assert!(data.len() <= mumble_client_protocol::PLUGIN_DATA_MAX);
                 let packet = wire::decode(&data).expect("valid packet");
                 if let Packet::AvailabilityRequest {
@@ -150,7 +150,7 @@ impl Pair {
                 }
                 sent.push((to, packet));
             }
-            for (to, data) in self.holder.take_outgoing(holder_now) {
+            for (to, _, data) in self.holder.take_outgoing(holder_now) {
                 if to.contains(&BOT) {
                     self.bot.on_event(plugin_data(ALICE, &data), self.now);
                 }
@@ -598,7 +598,7 @@ impl Scripted {
         for _ in 0..ms / 100 {
             self.now += 100;
             self.bot.tick(self.now);
-            for (to, data) in self.bot.take_outgoing(self.now) {
+            for (to, _, data) in self.bot.take_outgoing(self.now) {
                 sent.push((to, wire::decode(&data).expect("valid packet")));
             }
         }

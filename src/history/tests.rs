@@ -49,6 +49,8 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
         link: Link::Relay,
         max_requesters: 8,
         record_images: true,
+        search: true,
+        unconfirmed_deletion_days: 30,
     }
 }
 
@@ -300,7 +302,7 @@ impl Holder {
         for _ in 0..ms / 100 {
             self.now += 100;
             self.core.tick(self.now);
-            for (to, data) in self.core.take_outgoing(self.now) {
+            for (to, _, data) in self.core.take_outgoing(self.now) {
                 assert!(data.len() <= mumble_client_protocol::PLUGIN_DATA_MAX);
                 out.push((to, wire::decode(&data).expect("valid packet")));
             }
@@ -605,7 +607,7 @@ fn outgoing_packets_are_paced_below_the_server_limit() {
     let mut first_second = Vec::new();
     for _ in 0..10 {
         bot.now += 100;
-        for (to, data) in bot.core.take_outgoing(bot.now) {
+        for (to, _, data) in bot.core.take_outgoing(bot.now) {
             first_second.push((to, wire::decode(&data).expect("valid packet")));
         }
     }
@@ -641,13 +643,15 @@ fn the_notice_states_the_real_limits() {
         cfg.read_back_days = read_back;
         cfg.backfill = false;
         cfg.record_images = false;
+        cfg.search = false;
         notice(&cfg, &["Lobby"])
     };
     let framed = |limits: &str| {
         format!(
             "<b>History bot</b><br>This bot records the chat of Lobby, so Mumcord users can \
              load messages from before they joined (history sync). {limits} Private messages \
-             and voice are never recorded."
+             and voice are never recorded. Messages their authors delete are removed from the \
+             record; people who already saw them keep them."
         )
     };
     // Without pictures, the text of the limits before spec 07 stays word for word.
@@ -681,6 +685,7 @@ fn the_notice_states_the_real_limits() {
     // Pictures are stored by default and the notice says so, after the limits (FR-7.70).
     let mut pictures = config(&["Lobby"], &[]);
     pictures.backfill = false;
+    pictures.search = false;
     pictures.read_back_days = 14;
     assert_eq!(
         notice(&pictures, &["Lobby"]),
@@ -689,11 +694,14 @@ fn the_notice_states_the_real_limits() {
              chat are stored with the messages. People who join can read the last 14 days."
         )
     );
+    // Search is on by default and named after the limits (FR-7.70).
     let mut with_backfill = config(&["Lobby"], &[]);
     with_backfill.read_back_days = 14;
     assert!(notice(&with_backfill, &["Lobby"]).ends_with(
-        "People who join can read the last 14 days. Private messages and voice are never \
-         recorded. After downtime the bot asks Mumcord users who share their history for the \
+        "People who join can read the last 14 days. Mumcord users can search the recorded \
+         messages of channels they are in. Private messages and voice are never recorded. \
+         Messages their authors delete are removed from the record; people who already saw them \
+         keep them. After downtime the bot asks Mumcord users who share their history for the \
          messages it missed in these channels."
     ));
 }
@@ -991,3 +999,4 @@ mod backfill;
 mod fast;
 mod retention;
 mod shutdown;
+mod v2_cd;

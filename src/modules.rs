@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::hello;
 use crate::history::config::Link;
 use crate::history::core::HIST2_FEATURE;
+use crate::history::msgedit::FEATURE as MSGEDIT_FEATURE;
 use crate::history::{self, FastSetup, store::Store};
 use crate::music::{self, Player};
 use crate::peer::wire::P2P_FEATURE;
@@ -141,10 +142,12 @@ pub async fn run_until(
         }
         _ => (None, None),
     };
-    let features: &[&str] = if fast_identity.is_some() {
-        &[HIST2_FEATURE, P2P_FEATURE]
-    } else {
-        &[]
+    // `hist2` and `msgedit`: the bot answers v2 on plugin data (search, changes) and takes
+    // change notices whether or not it has a fast link; `p2p` only with one (FR-7.56, MB-21.1).
+    let features: &[&str] = match (enabled.contains(&Module::History), fast_identity.is_some()) {
+        (true, true) => &[HIST2_FEATURE, MSGEDIT_FEATURE, P2P_FEATURE],
+        (true, false) => &[HIST2_FEATURE, MSGEDIT_FEATURE],
+        (false, _) => &[],
     };
     let hello = hello::encode(enabled, features);
     let fast = fast_identity.map(|identity| FastSetup {

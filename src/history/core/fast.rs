@@ -19,7 +19,10 @@ use crate::history::hash::content_hash;
 use crate::history::images::{self, hex};
 use crate::history::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use crate::history::store::Record;
-use crate::history::v2::{DenyReason, Dir, MAX_BLOB, MAX_LIST, Message, MessageRef, Request};
+use crate::history::v2::{
+    Answer, DenyReason, Dir, Edited, MAX_BLOB, MAX_CHANGES, MAX_FRAME, MAX_HITS, MAX_LIST, Message,
+    MessageRef, Request,
+};
 
 /// The hello feature of holders and requesters of history sync v2. Mumcord asks a holder over
 /// the fast link only when its hello lists this and `p2p`.
@@ -48,6 +51,8 @@ pub enum FastReply {
     },
     Messages(Vec<Message>),
     Blob(Vec<u8>),
+    /// A `hits` or `changes` answer, one frame.
+    Answer(Answer),
     /// The requester has to prove a password on the same stream first.
     Challenge(Nonce),
     Deny(DenyReason),
@@ -202,13 +207,45 @@ impl Core {
                 hash,
                 size,
             } => self.fast_blob(requester, *channel, hash, *size, now),
+            Request::Search {
+                channel,
+                query,
+                before,
+                limit,
+            } => {
+                let allowed = self
+                    .peers
+                    .get_mut(&requester)
+                    .is_some_and(|p| p.search_budget.take(now));
+                if !allowed {
+                    return FastReply::Deny(DenyReason::Rate);
+                }
+                FastReply::Answer(self.serve_search(
+                    requester,
+                    *channel,
+                    query,
+                    *before,
+                    (*limit, MAX_HITS),
+                    now,
+                ))
+            }
+            Request::Changes {
+                channel,
+                since,
+                limit,
+            } => {
+                let limit = (*limit).min(u32::try_from(MAX_CHANGES).unwrap_or(u32::MAX));
+                FastReply::Answer(
+                    self.serve_changes(requester, *channel, *since, limit, MAX_FRAME, now),
+                )
+            }
             Request::Unsupported => FastReply::Deny(DenyReason::Unsupported),
         }
     }
 
     /// Why `requester` gets nothing from `channel`: a locked channel it only listens to is
     /// named as such, everything else looks the same from outside (FR-7.27).
-    fn fast_refusal(&self, requester: u32, channel: u32) -> DenyReason {
+    pub(super) fn fast_refusal(&self, requester: u32, channel: u32) -> DenyReason {
         let listening_only = self
             .peers
             .get(&requester)
@@ -303,7 +340,7 @@ impl Core {
     /// Whether `requester` may be sent content of `channel` without a new `list`: an open
     /// channel always, a locked one only while the proof of the `list` before is fresh and the
     /// own Enter permission still holds.
-    fn fast_proven(&self, requester: u32, channel: u32, now: i64) -> bool {
+    pub(super) fn fast_proven(&self, requester: u32, channel: u32, now: i64) -> bool {
         if !channel_locked(&self.state, channel) || self.tokens.is_empty() {
             return true;
         }
@@ -319,7 +356,7 @@ impl Core {
                 .is_some_and(|&(_, enter)| enter)
     }
 
-    fn fast_list_refs(&mut self, requester: u32, list: &Listing, now: i64) -> FastReply {
+    pub(super) fn fast_list_refs(&mut self, requester: u32, list: &Listing, now: i64) -> FastReply {
         // Checked again: the proof may have taken a moment.
         let Some((key, from, to)) = self.answer_range(
             requester,
@@ -365,7 +402,7 @@ impl Core {
         }
     }
 
-    fn fast_get(
+    pub(super) fn fast_get(
         &mut self,
         requester: u32,
         channel: u32,
@@ -439,7 +476,7 @@ impl Core {
                 b: stored.body,
                 k,
                 second_hand: stored.backfilled,
-                edited: None,
+                edited: stored.edited.map(|(at, k, rev)| Edited { at, k, rev }),
             });
         }
         tracing::debug!(count = messages.len(), "history: sending messages");
@@ -537,10 +574,10 @@ impl Core {
 }
 
 /// The parts of a `list` request, kept with its challenge.
-struct Listing {
-    channel: u32,
-    before: i64,
-    after: Option<i64>,
-    limit: u32,
-    dir: Dir,
+pub(super) struct Listing {
+    pub(super) channel: u32,
+    pub(super) before: i64,
+    pub(super) after: Option<i64>,
+    pub(super) limit: u32,
+    pub(super) dir: Dir,
 }
