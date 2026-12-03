@@ -35,11 +35,14 @@ use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use super::store::{Record, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
 use crate::checks::resolve_channel;
+use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
 
 mod backfill;
+mod fast;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
+pub use fast::{FastReply, HIST2_FEATURE};
 
 /// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
 /// answers reach down to the floor of its config instead (FR-7.3).
@@ -129,6 +132,10 @@ struct Peer {
     /// Channels this person receives live (in it or listening to it) and since when.
     live: HashMap<u32, i64>,
     budget: Bucket,
+    /// Requests over the fast link (FR-7.42).
+    fast_budget: Bucket,
+    /// The person's hello lists `hist2` and `p2p`: a Mumcord that may ask over the fast link.
+    fast_capable: bool,
 }
 
 struct Serve {
@@ -170,6 +177,8 @@ pub struct Core {
     pacing: Bucket,
     /// The requester side (spec 06).
     backfill: backfill::Backfill,
+    /// The holder side of the fast link (spec 07, FR-7.20 … FR-7.27).
+    fast: fast::Serving,
 }
 
 impl Core {
@@ -187,6 +196,7 @@ impl Core {
             outbox: Outbox::default(),
             pacing: Bucket::new(SEND_RATE, SEND_BURST, now),
             backfill: backfill::Backfill::default(),
+            fast: fast::Serving::default(),
         }
     }
 
@@ -201,8 +211,16 @@ impl Core {
         self.state.channels = state.channels.clone();
         self.state.users = state.users.clone();
         self.state.session = state.session;
-        self.peers
-            .retain(|session, _| state.users.contains_key(session));
+        let gone: Vec<u32> = self
+            .peers
+            .keys()
+            .filter(|session| !state.users.contains_key(session))
+            .copied()
+            .collect();
+        for session in gone {
+            self.peers.remove(&session);
+            self.fast.left(session);
+        }
         for user in state.users.values() {
             self.user_seen(user, now);
         }
@@ -236,6 +254,12 @@ impl Core {
                     self.on_packet(sender, &data.data, now);
                 }
             }
+            Event::PluginData(data) if data.data_id == HELLO_ID => {
+                if let Some(peer) = data.sender.and_then(|s| self.peers.get_mut(&s)) {
+                    peer.fast_capable = hello_lists(&data.data, HIST2_FEATURE)
+                        && hello_lists(&data.data, P2P_FEATURE);
+                }
+            }
             // Sessions are only valid per connection; the next login describes everyone again.
             Event::Disconnected(_) => {
                 self.state = ServerState::default();
@@ -246,6 +270,7 @@ impl Core {
                 self.queries.clear();
                 self.outbox = Outbox::default();
                 self.backfill = backfill::Backfill::default();
+                self.fast = fast::Serving::default();
             }
             _ => {}
         }
@@ -256,6 +281,8 @@ impl Core {
             inside: user.channel_id,
             live: HashMap::new(),
             budget: Bucket::new(PEER_RATE, PEER_BURST, now),
+            fast_budget: Bucket::new(fast::RATE, fast::BURST, now),
+            fast_capable: false,
         });
         peer.inside = user.channel_id;
         let channels: HashSet<u32> = std::iter::once(user.channel_id)
@@ -274,6 +301,7 @@ impl Core {
         });
         self.challenges
             .retain(|c| c.requester != session || c.channel == inside);
+        self.fast.moved(session, inside);
     }
 
     /// The server's answer to an own PermissionQuery in `channel`: whether the bot may enter.
@@ -291,6 +319,7 @@ impl Core {
         self.serves.retain(|s| s.requester != session);
         self.challenges.retain(|c| c.requester != session);
         self.outbox.forget(session);
+        self.fast.left(session);
         self.holder_left(session, now);
     }
 
@@ -369,6 +398,7 @@ impl Core {
                 &Packet::Deny { req: challenge.req },
             );
         }
+        self.fast.expire(now);
         self.backfill_tick(now);
     }
 

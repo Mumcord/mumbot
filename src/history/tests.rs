@@ -976,5 +976,6 @@ fn open_channels_need_no_proof_even_with_tokens() {
 }
 
 mod backfill;
+mod fast;
 mod retention;
 mod shutdown;

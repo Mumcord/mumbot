@@ -391,7 +391,7 @@ impl Store {
     /// `body` with its pictures inline again, exactly as received.
     pub fn restore(&self, body: &str) -> Result<String> {
         let mut failed = None;
-        let restored = images::restore(body, |image| match self.picture(image) {
+        let restored = images::restore(body, |image| match self.picture(&image.hash, image.size) {
             Ok(bytes) => bytes,
             Err(error) => {
                 failed = Some(error);
@@ -404,13 +404,13 @@ impl Store {
         }
     }
 
-    /// The bytes of a stored picture, if it is there and matches the reference.
-    pub fn picture(&self, image: &ImageRef) -> Result<Option<Vec<u8>>> {
+    /// The bytes of a stored picture, if it is there and has that size.
+    pub fn picture(&self, hash: &[u8; 32], size: u32) -> Result<Option<Vec<u8>>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
                 "SELECT bytes FROM picture WHERE sha256 = ?1 AND size = ?2",
-                params![image.hash.as_slice(), image.size],
+                params![hash.as_slice(), size],
                 |row| row.get(0),
             )
             .optional()?;
@@ -1168,14 +1168,16 @@ mod tests {
         assert_eq!(count(&store, "picture"), 1);
         let image = crate::history::images::references(&stored_keys(&store)[0].0)[0];
         assert_eq!(
-            store.picture(&image).expect("picture").map(|b| b.len()),
+            store
+                .picture(&image.hash, image.size)
+                .expect("picture")
+                .map(|b| b.len()),
             Some(image.size as usize)
         );
-        let wrong_size = ImageRef {
-            size: image.size + 1,
-            ..image
-        };
-        assert_eq!(store.picture(&wrong_size).expect("picture"), None);
+        assert_eq!(
+            store.picture(&image.hash, image.size + 1).expect("picture"),
+            None
+        );
         // One user left: the picture stays.
         store.prune(Some(15), None).expect("prune");
         assert_eq!(store.collect_garbage().expect("gc"), 0);
