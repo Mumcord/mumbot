@@ -171,13 +171,13 @@ impl HistoryConfig {
         (self.max_messages_per_channel != UNLIMITED).then_some(self.max_messages_per_channel)
     }
 
-    /// The oldest send time the bot gives anyone at `now` (FR-7.3): the read-back limit when
-    /// set, else the retention when limited, else `None`.
-    /// Hidden messages hidden before this time are erased (MB-21.8).
+    /// Messages hidden by an unconfirmed deletion before this time are erased (MB-21.8).
     pub fn unconfirmed_before(&self, now: i64) -> i64 {
         now - i64::from(self.unconfirmed_deletion_days) * DAY_MS
     }
 
+    /// The oldest send time the bot gives anyone at `now` (FR-7.3): the read-back limit when
+    /// set, else the retention when limited, else `None`.
     pub fn floor(&self, now: i64) -> Option<i64> {
         days_ms(self.read_back_days)
             .or_else(|| self.retention_ms())
