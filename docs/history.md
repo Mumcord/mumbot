@@ -172,6 +172,78 @@ answering, stores until when it received its channels, writes everything into th
 and exits with code 0 within 5 seconds. A hard kill or a power cut stays safe (SQLite's
 write-ahead log), it only leaves the `-wal` file to be folded in at the next start.
 
+## Search
+
+Mumcord 0.11.0 and newer can search what the bot recorded. The bot keeps a full-text index of
+the plain text of every message (SQLite FTS5 with the trigram tokenizer; markup and pictures are
+never indexed) and answers a `search` on the fast link (at most 50 hits) and over plugin data
+(`mumcord.history2`, at most 20 hits, for Mumcord clients without a fast link). The rules are
+Mumcord's own, so every holder finds the same:
+
+- A query is split at spaces into at most 8 terms of at least 3 characters (at most 128 bytes in
+  all); shorter words are left out. A message matches when its text contains every term,
+  ignoring case. Nothing is query syntax: quotes, `OR` or `*` are searched as typed.
+- Hits come newest first, with the sender and an excerpt of at most 300 bytes of plain text
+  around the first match. The context of a hit is read with small `list` and `get` requests.
+- Only what the person may read is searched: a channel they receive, a locked one only from
+  inside (with a recent password proof when the bot holds channel passwords), only messages from
+  before they joined, and nothing older than `read_back_days`. A search in a channel they may not
+  read is refused like a `list` there, without hits or counts.
+- A search runs at most 2 seconds; one person may search 5 times at once and then once every
+  2 seconds on the fast link; over plugin data searches share the request budget of history
+  sync. The query is never logged or stored.
+
+After the update the index of the messages stored so far is built in the background, newest
+first, 500 messages every quarter of a second; recording and answering go on meanwhile. Search
+is complete a few minutes after the first start of the new version and finds what is indexed
+until then. `search = false` keeps no index (it is emptied) and refuses every search.
+
+The index adds roughly as much as the text itself to the file (the trigram positions of every
+character; it keeps no copy of the text). One million searchable text messages need about 0.5
+to 1 GB.
+
+## Edited and deleted messages
+
+Mumcord 0.11.0 lets people edit (within 24 hours) and delete their own messages. Their Mumcord
+tells the bot with a change notice (plugin data `mumcord.msgedit`; the bot's hello lists
+`msgedit`). The bot carries a notice out only when the certificate the server reports for the
+sender is the certificate the message was recorded with, so nobody can change another person's
+messages. A guest without a certificate cannot be told apart from someone who took their name
+later; their notices are ignored. Notices beyond one every 2 seconds per person (a burst of 10),
+revisions that are not newer, edits after 24 hours and edits that add or remove pictures are
+dropped and counted, never shown.
+
+- **Deleted**: the message, its search entry and (with the next retention run) its pictures are
+  removed from the database. A deletion marker without text or name stays (channel, reference
+  key, send time, deletion time). The message is never served again, on any path, and never comes
+  back: a backfill offering it again is dropped and counted.
+- **Edited**: the stored text is replaced, no earlier version is kept, and the search index
+  follows the new text. Mumcord users get the new text with the time of the edit and the key of
+  the original text. A backfilled copy of the original text is stored in its edited form, or
+  dropped when the edited message is already there.
+- **Change log**: every change the bot verified itself is written to its change log and served
+  with `changes` (on the fast link up to 1000 records, over plugin data up to 100), so Mumcord
+  users who were away learn of it. Each database has a random epoch and one rising sequence
+  number that is never reused; a requester with an old cursor gets the newer records, one with an
+  unknown epoch the whole log with `reset`. Deletion records are listed whatever the read-back
+  limit (they carry no text), edit records outside what the requester may read without their
+  text. Records are kept at least 90 days after the change; with unlimited retention for good.
+  Deletion markers go with the retention, never with the count limit or the size cap.
+- **Passed on by others**: the bot serves only changes it verified itself. A deletion that
+  someone other than the author passes on hides a message
+  the bot recorded itself at once and erases its text when the author confirms the deletion or
+  after `unconfirmed_deletion_days` (default 30); a backfilled copy is erased at once. Such
+  edits never replace a recorded text. The bot does not yet ask Mumcord users for their change
+  logs after downtime, so today these come only from tests and the tester tool.
+
+People who already saw a message keep it: those on other Mumble clients, older Mumcord versions,
+and anyone who copied it. The bot's comment says so.
+
+For tests, the tester build carries a change out on a database file without a server
+(`mumbot history-change --database FILE --channel Lobby --key <32 hex> --sent-at <ms> --by
+<certificate hash> [--edit BODY]`, with the bot stopped) and sends a notice for a message it
+sent itself (`mumbot msg-edit --text HTML --sent-at <ms> [--edit HTML] --to NAME`).
+
 ## Filling gaps after downtime
 
 While the bot is offline (maintenance, crash, network loss), people keep chatting and the bot
@@ -300,7 +372,8 @@ ordinary user with a comment.
 Mumcord 0.11 and newer read the history of a bot that offers it over an encrypted peer-to-peer
 connection instead of plugin data (history sync v2): pages of 500 messages, up to 8 MB per
 answer, pictures included, instead of about 3 KB per second. The bot offers it with
-`link = "relay"`, the default, and announces it in its hello (features `hist2` and `p2p`).
+`link = "relay"`, the default, and announces it in its hello (feature `p2p`, next to `hist2`
+and `msgedit`, which it always announces).
 
 **What it needs:** a [mumpeer](https://github.com/Mumcord/mumpeer) relay on the server, announced
 by a peer bot ([peer.md](peer.md)), whose use list allows history (`hist`). Easiest: run the peer
@@ -338,8 +411,8 @@ per person: 4 open requests, 5 requests per second (burst 20), a request without
 30 seconds is closed, a connection without requests for 60 seconds as well. Connections end when
 the person leaves the server, when the bot reconnects and when it stops.
 
-`link = "off"` turns the fast link off: the bot then announces neither `hist2` nor `p2p` and
-answers over plugin data only. Direct connections without a relay (`"direct"`, `"both"`) need an
+`link = "off"` turns the fast link off: the bot then does not announce `p2p` and answers over
+plugin data only (v1 pages, and v2 search and changes on `mumcord.history2`). Direct connections without a relay (`"direct"`, `"both"`) need an
 addition to Mumcord's connection library first and are not available yet.
 
 ### Locked channels
