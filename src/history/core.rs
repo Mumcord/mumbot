@@ -379,8 +379,9 @@ impl Core {
                 req,
                 channel,
                 count,
+                now: holder_now,
                 ..
-            } => self.on_availability(sender, req, channel, count),
+            } => self.on_availability(sender, req, channel, count, holder_now, now),
             Packet::Hashes {
                 req,
                 index,
@@ -471,6 +472,7 @@ impl Core {
                 count: u32::try_from(summary.count).unwrap_or(u32::MAX),
                 oldest,
                 newest,
+                now: Some(now),
             },
         );
     }

@@ -54,6 +54,8 @@ struct Pair {
     bot: Core,
     holder: Core,
     now: i64,
+    /// How far the holder's clock is ahead of the bot's (negative: behind).
+    holder_clock: i64,
     /// When the bot asked who has messages, and for which channel and range.
     areqs: Vec<(i64, u32, i64, i64)>,
 }
@@ -61,19 +63,25 @@ struct Pair {
 impl Pair {
     /// Both are online from `START`.
     fn new(cfg: HistoryConfig) -> Self {
+        Self::with_holder_clock(cfg, 0)
+    }
+
+    /// Like [`Pair::new`], with the holder's clock off by `holder_clock`.
+    fn with_holder_clock(cfg: HistoryConfig, holder_clock: i64) -> Self {
         let mut bot = Core::new(cfg, Vec::new(), Store::in_memory().expect("store"), START);
         bot.resync(&state_of(BOT), START);
         let mut holder = Core::new(
             config(&["Lobby", "Raid"], &[]),
             Vec::new(),
             Store::in_memory().expect("store"),
-            START,
+            START + holder_clock,
         );
-        holder.resync(&state_of(ALICE), START);
+        holder.resync(&state_of(ALICE), START + holder_clock);
         Self {
             bot,
             holder,
             now: START,
+            holder_clock,
             areqs: Vec::new(),
         }
     }
@@ -100,7 +108,7 @@ impl Pair {
                 reason: None,
                 ban: false,
             },
-            at,
+            at + self.holder_clock,
         );
     }
 
@@ -115,7 +123,7 @@ impl Pair {
                 actor: None,
                 echoed_rights: 0,
             }),
-            at,
+            at + self.holder_clock,
         );
     }
 
@@ -125,8 +133,9 @@ impl Pair {
         let mut sent = Vec::new();
         for _ in 0..ms / 100 {
             self.now += 100;
+            let holder_now = self.now + self.holder_clock;
             self.bot.tick(self.now);
-            self.holder.tick(self.now);
+            self.holder.tick(holder_now);
             for (to, data) in self.bot.take_outgoing(self.now) {
                 assert!(data.len() <= mumble_client_protocol::PLUGIN_DATA_MAX);
                 let packet = wire::decode(&data).expect("valid packet");
@@ -137,11 +146,11 @@ impl Pair {
                     self.areqs.push((self.now, channel, from, to));
                 }
                 if to.contains(&ALICE) {
-                    self.holder.on_event(plugin_data(BOT, &data), self.now);
+                    self.holder.on_event(plugin_data(BOT, &data), holder_now);
                 }
                 sent.push((to, packet));
             }
-            for (to, data) in self.holder.take_outgoing(self.now) {
+            for (to, data) in self.holder.take_outgoing(holder_now) {
                 if to.contains(&BOT) {
                     self.bot.on_event(plugin_data(ALICE, &data), self.now);
                 }
@@ -361,6 +370,66 @@ fn copies_stamped_a_second_or_a_few_seconds_apart_are_duplicates() {
 }
 
 #[test]
+fn a_holder_whose_clock_runs_ahead_brings_no_duplicates_and_its_times_are_corrected() {
+    // The holder's clock runs 20 s ahead: its copy of what both saw before the bot left falls
+    // inside the gap, stamped far beyond `SKEW_MS` from the bot's copy.
+    const FAST: i64 = 20_000;
+    let mut pair = Pair::with_holder_clock(config(&["Lobby"], &[]), FAST);
+    pair.bot_records(LEFT - 2_000, "seen by both");
+    pair.holder_records(LEFT - 2_000 + FAST, "seen by both");
+    pair.bot_leaves(LEFT);
+    pair.holder_records(LEFT + 60_000 + FAST, "missed");
+    pair.bot_returns(BACK);
+    pair.run(30_000);
+
+    let rows = pair
+        .bot
+        .store()
+        .messages_between("Lobby", 0, i64::MAX, 10_000)
+        .expect("rows");
+    let got: Vec<(&str, i64)> = rows.iter().map(|r| (r.body.as_str(), r.sent_at)).collect();
+    let [("seen by both", seen), ("missed", missed)] = got.as_slice() else {
+        panic!("one copy each: {got:?}");
+    };
+    assert_eq!(*seen, LEFT - 2_000);
+    // Stored by the bot's clock (give or take the summary's way through the server).
+    assert!(
+        (missed - (LEFT + 60_000)).abs() <= 1_000,
+        "stored at {missed}"
+    );
+}
+
+#[test]
+fn a_holder_whose_clock_runs_behind_has_its_times_corrected() {
+    // The holder's clock runs 20 s behind: what it holds from the gap would be stored 20 s
+    // early, and its copy of what the bot saw before leaving falls before the gap.
+    const SLOW: i64 = -20_000;
+    let mut pair = Pair::with_holder_clock(config(&["Lobby"], &[]), SLOW);
+    pair.bot_records(LEFT - 2_000, "seen by both");
+    pair.holder_records(LEFT - 2_000 + SLOW, "seen by both");
+    pair.bot_leaves(LEFT);
+    pair.holder_records(LEFT + 60_000 + SLOW, "missed");
+    pair.bot_returns(BACK);
+    pair.run(30_000);
+
+    let rows = pair
+        .bot
+        .store()
+        .messages_between("Lobby", 0, i64::MAX, 10_000)
+        .expect("rows");
+    let got: Vec<(&str, i64)> = rows.iter().map(|r| (r.body.as_str(), r.sent_at)).collect();
+    let [("seen by both", seen), ("missed", missed)] = got.as_slice() else {
+        panic!("one copy each: {got:?}");
+    };
+    assert_eq!(*seen, LEFT - 2_000);
+    // Stored by the bot's clock (give or take the summary's way through the server).
+    assert!(
+        (missed - (LEFT + 60_000)).abs() <= 1_000,
+        "stored at {missed}"
+    );
+}
+
+#[test]
 fn more_than_500_messages_are_loaded_in_further_rounds() {
     let mut pair = Pair::new(config(&["Lobby"], &[]));
     pair.bot_leaves(LEFT);
@@ -558,6 +627,7 @@ impl Scripted {
                     count,
                     oldest: LEFT,
                     newest: BACK - 1,
+                    now: None,
                 },
             );
         }

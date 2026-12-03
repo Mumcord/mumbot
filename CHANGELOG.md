@@ -6,6 +6,17 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- History module: messages backfilled from a Mumcord user whose clock runs wrong by more than a
+  few seconds are no longer stored twice. Mumble has no server time, so every client stamps
+  messages with its own clock, and a copy stamped 20 seconds off did not count as the same
+  message; the bot then also handed both copies to everyone who synced from it. Holders now send
+  their clock with their summary (`now` in `avail`, an optional field that older versions
+  ignore), and the bot corrects a holder's send times by the difference before comparing and
+  storing them. The bot also sends its own clock when it answers. Thanks to @timothysu for the
+  fix
+
 ### Added
 
 - History module: after downtime the bot fills its gaps. It asks the Mumcord users on the server

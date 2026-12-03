@@ -328,6 +328,7 @@ fn a_late_joiner_gets_the_channel_history_like_from_a_mumcord_holder() {
                 count: 2,
                 oldest: START + 1_000,
                 newest: START + 2_000,
+                now: Some(joined + 1_000),
             }
         )]
     );

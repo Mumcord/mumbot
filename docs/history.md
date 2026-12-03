@@ -45,7 +45,7 @@ means every channel). For each message the bot stores one row in its SQLite file
 | Field | Content |
 | --- | --- |
 | channel | The channel's path below the root, for example `Lobby` or `Lobby/Sub`. |
-| sent_at | When the bot received the message (Unix milliseconds); Mumble has no server timestamps. For a [backfilled](#filling-gaps-after-downtime) message: the send time the holder supplied, so the message sorts into its real place. |
+| sent_at | When the bot received the message (Unix milliseconds); Mumble has no server timestamps. For a [backfilled](#filling-gaps-after-downtime) message: the send time the holder supplied, corrected for the holder's clock, so the message sorts into its real place. |
 | sender_name | The sender's name at that moment. |
 | sender_cert | The SHA-1 hash of the sender's client certificate, if they have one. |
 | body | The message HTML exactly as received: text, formatting, links, quotes and replies, and image references (`<img src="…">`). |
@@ -124,8 +124,14 @@ bot then never asks and ignores every answer.
 - Duplicates are recognized with Mumcord's rules: the same message stamped up to a second
   apart, or the same sender and text within 5 seconds. A message the bot already has is never
   stored twice.
-- A backfilled message keeps the holder's send time and gets the holder's name and certificate
-  hash as its origin (`origin_name`, `origin_cert`, `backfilled_at`). It is served to Mumcord
+- Clocks that run wrong: every holder sends its clock with its summary (`now` in `avail`). When
+  it is off from the bot's by more than a second (up to 7 days), the bot shifts that holder's
+  send times by the difference before comparing and storing them, so a holder whose clock runs
+  20 seconds or 5 minutes wrong brings no duplicates and its messages sort into their real
+  place. Holders that send no clock (older Mumcord and Mumbot versions) are taken as they are.
+  The bot sends its own clock when it answers, too.
+- A backfilled message keeps the holder's send time (corrected for its clock, see above) and
+  gets the holder's name and certificate hash as its origin (`origin_name`, `origin_cert`, `backfilled_at`). It is served to Mumcord
   users exactly like a recorded message; Mumcord shows everything from the bot as coming from
   the bot's history and cannot tell the two apart.
 - The retention applies unchanged.
