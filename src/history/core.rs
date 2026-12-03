@@ -40,12 +40,14 @@ use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
 
 mod backfill;
+mod catchup;
 mod changes;
 mod fast;
 mod search;
 mod slow;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
+pub use catchup::{CHANGES_EVERY_MS, MAX_PAGES as MAX_CHANGE_PAGES, OWN_ID_BIT};
 pub use fast::{FastReply, HIST2_FEATURE};
 pub use search::{QueryError, excerpt, terms};
 pub use slow::DATA_ID as DATA_ID2;
@@ -209,6 +211,8 @@ pub struct Core {
     slow: slow::Slow,
     /// Change notices (Mumcord spec 21).
     notices: changes::Notices,
+    /// Reading other holders' change lists (MB-21.8).
+    catchup: catchup::Catchup,
     /// When the next background step of the search index fill is due, and whether it is
     /// complete (FR-7.53).
     fill_at: i64,
@@ -236,6 +240,7 @@ impl Core {
             fast: fast::Serving::default(),
             slow: slow::Slow::default(),
             notices: changes::Notices::default(),
+            catchup: catchup::Catchup::default(),
             fill_at: now,
             fill_done: false,
         }
@@ -306,10 +311,14 @@ impl Core {
                 }
             }
             Event::PluginData(data) if data.data_id == HELLO_ID => {
-                if let Some(peer) = data.sender.and_then(|s| self.peers.get_mut(&s)) {
+                let Some(sender) = data.sender else {
+                    return;
+                };
+                if let Some(peer) = self.peers.get_mut(&sender) {
                     peer.hist2 = hello_lists(&data.data, HIST2_FEATURE);
                     peer.fast_capable = peer.hist2 && hello_lists(&data.data, P2P_FEATURE);
                 }
+                self.catch_up_holder(sender, now);
             }
             // Sessions are only valid per connection; the next login describes everyone again.
             Event::Disconnected(_) => {
@@ -324,6 +333,7 @@ impl Core {
                 self.fast = fast::Serving::default();
                 self.slow = slow::Slow::default();
                 self.notices = changes::Notices::default();
+                self.catchup = catchup::Catchup::default();
             }
             _ => {}
         }
@@ -377,6 +387,7 @@ impl Core {
         self.fast.left(session);
         self.slow.left(session);
         self.notices.left(session);
+        self.catchup.left(session);
         self.holder_left(session, now);
     }
 
@@ -472,6 +483,7 @@ impl Core {
         self.fast.expire(now);
         self.fill_search(now);
         self.backfill_tick(now);
+        self.catch_up_tick(now);
     }
 
     /// Packets due now, paced below the server's limit, as (receivers, data).

@@ -75,6 +75,9 @@ impl Core {
             }
             Assembled::Document(document) => document,
         };
+        if self.catchup.awaits(sender, id) {
+            return self.on_changes_answer(sender, id, &document, now);
+        }
         let answer = if !self.spend(sender, now) {
             Answer::Deny {
                 why: DenyReason::Rate,
