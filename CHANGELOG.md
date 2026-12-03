@@ -8,6 +8,9 @@ All notable changes to Mumbot are listed here. The format follows
 
 ### Fixed
 
+- Test bot: `wait-message --from` (and `Bot::wait_message`) now also finds a message whose
+  sender left right after sending it. The sender was looked up among the users still online, so
+  a burst of messages followed by a quick disconnect could count as lost.
 - History module: messages backfilled from a Mumcord user whose clock runs wrong by more than a
   few seconds are no longer stored twice. Mumble has no server time, so every client stamps
   messages with its own clock, and a copy stamped 20 seconds off did not count as the same

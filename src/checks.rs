@@ -102,7 +102,11 @@ pub struct MessageCheck {
 #[cfg(feature = "tester")]
 impl MessageCheck {
     pub fn matches(&self, msg: &TextMessage, state: &ServerState) -> bool {
-        let sender = msg.actor.and_then(|s| state.users.get(&s));
+        // The sender as known on arrival: one who left right after sending is gone from `state`.
+        let sender = msg
+            .sender
+            .as_ref()
+            .or_else(|| msg.actor.and_then(|s| state.users.get(&s)));
         self.from
             .as_ref()
             .is_none_or(|name| sender.is_some_and(|u| &u.name == name))
@@ -298,5 +302,24 @@ mod tests {
             }
             .matches(&msg, &s)
         );
+    }
+
+    #[test]
+    #[cfg(feature = "tester")]
+    fn message_check_knows_a_sender_who_has_left() {
+        let mut s = state();
+        let alice = s.users.remove(&7).expect("alice");
+        let msg = TextMessage {
+            actor: Some(7),
+            sender: Some(alice),
+            target: TextTarget::channel(1),
+            message: "bye".to_owned(),
+        };
+        let from = |name: &str| MessageCheck {
+            from: Some(name.into()),
+            ..Default::default()
+        };
+        assert!(from("alice").matches(&msg, &s));
+        assert!(!from("bob").matches(&msg, &s));
     }
 }

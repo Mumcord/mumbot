@@ -307,6 +307,8 @@ async fn hold_keeps_the_bot_online_and_every_message_is_delivered() {
         .expect("write script");
     drop(stdin);
     assert!(burst.wait().await.expect("burst exit").success());
+    // Messages of a sender who has already left still count as theirs.
+    obs.wait_user_gone(&b).await.expect("burst bot leaves");
     for n in 1..=6 {
         obs.wait_message(&MessageCheck {
             from: Some(b.clone()),
