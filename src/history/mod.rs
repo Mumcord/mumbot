@@ -224,8 +224,8 @@ pub fn announce(bot: &Bot, config: &HistoryConfig) -> Result<()> {
     bot.set_comment(&notice(config, &names))
 }
 
-/// The comment that tells everyone what the bot records (FR-4.17) and that it asks for what
-/// it missed (FR-6.21).
+/// The comment that tells everyone what the bot records (FR-4.17), how long it keeps it and
+/// how far back people may read (FR-7.70), and that it asks for what it missed (FR-6.21).
 pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
     let which = if config.records_all() && config.exclude.is_empty() {
         "all channels".to_owned()
@@ -238,7 +238,27 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let days = config.retention_days;
+    let days = |n: u32| format!("{n} day{}", if n == 1 { "" } else { "s" });
+    let unlimited_days = config.retention_ms().is_none();
+    let kept = match (unlimited_days, config.max_messages()) {
+        (false, Some(max)) => format!(
+            "Messages are kept for {} (at most {max} per channel).",
+            days(config.retention_days)
+        ),
+        (false, None) => format!("Messages are kept for {}.", days(config.retention_days)),
+        (true, Some(max)) => {
+            format!("The newest {max} messages per channel are kept, without a time limit.")
+        }
+        (true, None) => "Messages are kept without a time limit.".to_owned(),
+    };
+    let read = if config.read_back_days == 0 {
+        String::new()
+    } else {
+        format!(
+            " People who join can read the last {}.",
+            days(config.read_back_days)
+        )
+    };
     let backfill = if config.backfill {
         " After downtime the bot asks Mumcord users who share their history for the messages it \
          missed in these channels."
@@ -247,10 +267,8 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
     };
     format!(
         "<b>History bot</b><br>This bot records the chat of {which}, so Mumcord users can load \
-         messages from before they joined (history sync). Messages are kept for {days} day{} \
-         (at most {} per channel). Private messages and voice are never recorded.{backfill}",
-        if days == 1 { "" } else { "s" },
-        config.max_messages_per_channel,
+         messages from before they joined (history sync). {kept}{read} Private messages and \
+         voice are never recorded.{backfill}"
     )
 }
 
