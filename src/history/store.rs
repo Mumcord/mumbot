@@ -8,6 +8,7 @@
 //! `picture`; reads for the v1 path and the backfill put the pictures back, so they see the
 //! bodies exactly as received. Each message also stores its v2 reference key.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -16,10 +17,17 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use super::hash::{Content, REF_KEY_LEN, ref_key};
 use super::images::{self, ImageRef};
 
+mod changes;
+mod search;
+
+pub use changes::{Applied, Change, ChangeKind, LoggedChange, Refusal, Trust};
+pub use search::Found;
+
 /// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
 /// backfilled messages and the table `channel_state`; version 3 (spec 07) the reference keys,
-/// the pictures and incremental auto-vacuum.
-const SCHEMA_VERSION: i64 = 3;
+/// the pictures and incremental auto-vacuum; version 4 the search index; version 5 the change
+/// log, deletion markers and edited messages.
+const SCHEMA_VERSION: i64 = 5;
 /// `PRAGMA auto_vacuum` value of incremental auto-vacuum.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// Free pages returned to the file system per step after a retention run (FR-7.6).
@@ -76,6 +84,19 @@ pub struct Stored {
     pub body: String,
     /// The bot got the message by backfill (FR-7.24).
     pub backfilled: bool,
+    /// For an edited message: when, the reference key of its original text, and the
+    /// revision (FR-7.65).
+    pub edited: Option<(i64, [u8; REF_KEY_LEN], u32)>,
+}
+
+/// What became of a backfilled message ([`Store::insert_backfilled`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backfilled {
+    Stored,
+    /// A deletion marker covers it: never stored again (FR-7.64).
+    Deleted,
+    /// Its edited copy is already here.
+    Duplicate,
 }
 
 /// A message's send time and, if it was backfilled, who supplied it and when.
@@ -84,6 +105,8 @@ pub type Sourced = (i64, Option<(Origin, i64)>);
 
 pub struct Store {
     conn: Connection,
+    /// Messages are written to the search index ([`Store::set_search`]).
+    search: Cell<bool>,
 }
 
 impl Store {
@@ -202,12 +225,106 @@ impl Store {
             tx.execute_batch("PRAGMA user_version = 3;")?;
             tx.commit()?;
         }
+        if version < 4 {
+            let tx = conn.transaction()?;
+            // Contentless: the index keeps no copy of the text, the excerpt is cut from the
+            // message itself. Every row stored so far is below the fill marker and is indexed in the background,
+            // newest first (FR-7.53); rows written from now on are indexed as they are stored.
+            tx.execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+                     text, tokenize = 'trigram', content = '', contentless_delete = 1
+                 );
+                 CREATE TABLE IF NOT EXISTS search_fill (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     below INTEGER
+                 );
+                 INSERT OR IGNORE INTO search_fill (id, below)
+                     SELECT 1, COALESCE(MAX(id), 0) + 1 FROM message;
+                 CREATE TRIGGER IF NOT EXISTS message_fts_deleted AFTER DELETE ON message BEGIN
+                     DELETE FROM message_fts WHERE rowid = old.id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS message_fts_edited AFTER UPDATE OF body ON message BEGIN
+                     DELETE FROM message_fts WHERE rowid = old.id;
+                 END;
+                 PRAGMA user_version = 4;",
+            )?;
+            tx.commit()?;
+        }
+        if version < 5 {
+            let tx = conn.transaction()?;
+            let migrated: bool = tx.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('message') WHERE name = 'orig_ref_key'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !migrated {
+                tx.execute_batch(
+                    "ALTER TABLE message ADD COLUMN orig_ref_key BLOB;
+                     ALTER TABLE message ADD COLUMN edited_at INTEGER;
+                     ALTER TABLE message ADD COLUMN edit_rev INTEGER;",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS meta (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     epoch INTEGER NOT NULL,
+                     next_seq INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS change (
+                     seq INTEGER PRIMARY KEY,
+                     channel TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     ref_key BLOB NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     at INTEGER NOT NULL,
+                     by_cert TEXT NOT NULL,
+                     body TEXT,
+                     rev INTEGER NOT NULL,
+                     quote_keys BLOB
+                 );
+                 CREATE INDEX IF NOT EXISTS change_channel ON change (channel, seq);
+                 CREATE TABLE IF NOT EXISTS tombstone (
+                     id INTEGER PRIMARY KEY,
+                     channel TEXT NOT NULL,
+                     ref_key BLOB NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     deleted_at INTEGER NOT NULL,
+                     quote_keys BLOB,
+                     verified INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS tombstone_ref ON tombstone (channel, ref_key);
+                 CREATE TABLE IF NOT EXISTS hidden_message (
+                     id INTEGER PRIMARY KEY,
+                     channel TEXT NOT NULL,
+                     ref_key BLOB NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     sender_cert TEXT,
+                     body TEXT NOT NULL,
+                     hidden_at INTEGER NOT NULL
+                 );",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (id, epoch, next_seq) VALUES (1, ?1, 1)",
+                [new_epoch()?],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 5;")?;
+            tx.commit()?;
+        }
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
         if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
             // The mode of an existing file changes only with a full VACUUM (FR-7.6).
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            search: Cell::new(true),
+        })
+    }
+
+    /// The connection, for tests that look at the tables.
+    #[cfg(test)]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn insert(&self, record: &Record) -> Result<()> {
@@ -222,39 +339,75 @@ impl Store {
                 record.sender_name,
                 record.sender_cert,
                 body,
-                key_of(record, &body)
+                key_of(record, &body).as_slice()
             ],
         )?;
-        store_pictures(&tx, tx.last_insert_rowid(), &pictures)?;
+        let id = tx.last_insert_rowid();
+        store_pictures(&tx, id, &pictures)?;
+        self.index(&tx, id, &body)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Stores a message `origin` supplied at `now`; `record.sent_at` is the holder's send time
-    /// (FR-6.15, FR-6.16).
-    pub fn insert_backfilled(&self, record: &Record, origin: &Origin, now: i64) -> Result<()> {
+    /// (FR-6.15, FR-6.16). This is the one place backfilled messages are stored, so the
+    /// deletion markers and the change log are checked here (FR-7.64, FR-7.65, MB-21.7): a
+    /// deleted message is dropped, an original whose edited copy is here is a duplicate, and an
+    /// original whose edit is in the change log is stored in its edited form.
+    pub fn insert_backfilled(
+        &self,
+        record: &Record,
+        origin: &Origin,
+        now: i64,
+    ) -> Result<Backfilled> {
         let tx = self.conn.unchecked_transaction()?;
         let (body, pictures) = images::to_references(&record.body);
+        let key = key_of(record, &body);
+        if changes::tombstoned(&tx, &record.channel, &key, record.sent_at)? {
+            return Ok(Backfilled::Deleted);
+        }
+        if changes::held_edited(&tx, &record.channel, &key, record.sent_at)? {
+            return Ok(Backfilled::Duplicate);
+        }
+        let edit = changes::logged_edit(
+            &tx,
+            &record.channel,
+            &key,
+            record.sent_at,
+            record.sender_cert.as_deref(),
+        )?
+        // An edit changes the text only: its pictures must be the original's (FR-21.5).
+        .filter(|edit| images::references(&edit.body) == images::references(&body));
+        let (stored, current, edited) = match &edit {
+            Some(edit) => (edit.body.as_str(), key_of(record, &edit.body), Some(edit)),
+            None => (&*body, key, None),
+        };
         tx.execute(
             "INSERT INTO message
                  (channel, sent_at, sender_name, sender_cert, body,
-                  origin_name, origin_cert, backfilled_at, ref_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  origin_name, origin_cert, backfilled_at, ref_key,
+                  orig_ref_key, edited_at, edit_rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 record.channel,
                 record.sent_at,
                 record.sender_name,
                 record.sender_cert,
-                body,
+                stored,
                 origin.name,
                 origin.cert,
                 now,
-                key_of(record, &body)
+                current.as_slice(),
+                edited.map(|_| key.as_slice()),
+                edited.map(|e| e.at),
+                edited.map(|e| e.rev),
             ],
         )?;
-        store_pictures(&tx, tx.last_insert_rowid(), &pictures)?;
+        let id = tx.last_insert_rowid();
+        store_pictures(&tx, id, &pictures)?;
+        self.index(&tx, id, stored)?;
         tx.commit()?;
-        Ok(())
+        Ok(Backfilled::Stored)
     }
 
     /// Until when the bot received `channel` live, and its open gap (FR-6.3, FR-6.6). `None`
@@ -462,7 +615,8 @@ impl Store {
         to: i64,
     ) -> Result<Vec<Stored>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, sender_name, sender_cert, sent_at, body, origin_cert IS NOT NULL
+            "SELECT id, sender_name, sender_cert, sent_at, body, origin_cert IS NOT NULL,
+                    edited_at, orig_ref_key, COALESCE(edit_rev, 1)
              FROM message
              WHERE channel = ?1 AND ref_key = ?2 AND sent_at >= ?3 AND sent_at < ?4
              ORDER BY sent_at, id",
@@ -475,6 +629,16 @@ impl Store {
                 sent_at: row.get(3)?,
                 body: row.get(4)?,
                 backfilled: row.get(5)?,
+                edited: match (
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                ) {
+                    (Some(at), Some(key)) => {
+                        let rev: u32 = row.get(8)?;
+                        key.try_into().ok().map(|k| (at, k, rev))
+                    }
+                    _ => None,
+                },
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -589,8 +753,10 @@ impl Store {
                      SELECT id FROM message ORDER BY sent_at, id LIMIT ?1)",
                 [batch],
             )?;
-            // Pictures of the deleted messages free their space only once they are gone too.
+            // Pictures of the deleted messages free their space only once they are gone too,
+            // and the search index only once its deleted entries are merged away.
             self.remove_orphan_pictures()?;
+            self.optimize_index()?;
             size = self.live_bytes()?;
         }
         Ok(deleted)
@@ -616,7 +782,7 @@ impl Store {
 }
 
 /// The reference key of `record` with its body in reference form.
-fn key_of(record: &Record, body: &str) -> Vec<u8> {
+fn key_of(record: &Record, body: &str) -> [u8; REF_KEY_LEN] {
     ref_key(&Content {
         channel: &record.channel,
         sender_name: &record.sender_name,
@@ -624,7 +790,14 @@ fn key_of(record: &Record, body: &str) -> Vec<u8> {
         sent_at: record.sent_at,
         body,
     })
-    .to_vec()
+}
+
+/// A new change log epoch: random, positive as an SQLite integer (FR-7.60).
+fn new_epoch() -> Result<i64> {
+    let nonce = super::proof::nonce().context("no random numbers for the change log epoch")?;
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&nonce[..8]);
+    Ok(i64::from_be_bytes(bytes).checked_abs().unwrap_or(1).max(1))
 }
 
 /// Stores the pictures of message `id`, each picture once per database.
@@ -676,7 +849,7 @@ fn convert_rows(tx: &Transaction<'_>) -> Result<()> {
         let (body, pictures) = images::to_references(&record.body);
         tx.execute(
             "UPDATE message SET body = ?2, ref_key = ?3 WHERE id = ?1",
-            params![id, body, key_of(&record, &body)],
+            params![id, body, key_of(&record, &body).as_slice()],
         )?;
         store_pictures(tx, id, &pictures)?;
     }
@@ -940,7 +1113,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("version");
-            assert_eq!(version, 3);
+            assert_eq!(version, SCHEMA_VERSION);
         }
 
         // A downgrade in between sets the version back; the next upgrade must still work.
@@ -1150,7 +1323,7 @@ mod tests {
                     .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
                     .expect("pragma")
             };
-            assert_eq!(pragma("user_version"), 3);
+            assert_eq!(pragma("user_version"), SCHEMA_VERSION);
             assert_eq!(pragma("auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
         }
     }
@@ -1252,6 +1425,92 @@ mod tests {
                 .messages_by_ref("Raid", &key, 0, 100)
                 .expect("none")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_bundled_sqlite_has_fts5_with_the_trigram_tokenizer() {
+        let conn = Connection::open_in_memory().expect("db");
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(text, tokenize = 'trigram');
+             INSERT INTO t (rowid, text) VALUES (1, 'Hello Wörld'), (2, 'other');",
+        )
+        .expect("fts5 trigram");
+        let found: i64 = conn
+            .query_row("SELECT rowid FROM t WHERE t MATCH '\"LLO W\"'", [], |row| {
+                row.get(0)
+            })
+            .expect("match");
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn a_version_3_database_gets_the_index_and_the_change_log_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("history.sqlite3");
+        {
+            let store = Store::open(&path).expect("open");
+            for (i, body) in ["first zebra", "second zebra", "<img src=\"x\">"]
+                .iter()
+                .enumerate()
+            {
+                store
+                    .insert(&record("Lobby", i64::try_from(i).expect("i") * 1000, body))
+                    .expect("insert");
+            }
+            // Back to what schema version 3 had.
+            store
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER message_fts_deleted; DROP TRIGGER message_fts_edited;
+                     DROP TABLE message_fts; DROP TABLE search_fill; DROP TABLE meta;
+                     DROP TABLE change; DROP TABLE tombstone; DROP TABLE hidden_message;
+                     ALTER TABLE message DROP COLUMN orig_ref_key;
+                     ALTER TABLE message DROP COLUMN edited_at;
+                     ALTER TABLE message DROP COLUMN edit_rev;
+                     PRAGMA user_version = 3;",
+                )
+                .expect("downgrade");
+        }
+        let terms = ["zebra".to_owned()];
+        let search = |store: &mut Store| {
+            store
+                .search(
+                    "Lobby",
+                    &terms,
+                    (0, i64::MAX),
+                    50,
+                    std::time::Duration::from_secs(2),
+                )
+                .expect("search")
+                .expect("in time")
+                .0
+                .len()
+        };
+        let mut store = Store::open(&path).expect("migrate");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(count(&store, "message"), 3, "every row kept");
+        assert_eq!(search(&mut store), 0, "the index starts empty");
+        store
+            .insert(&record("Lobby", 5000, "new zebra"))
+            .expect("insert");
+        assert_eq!(search(&mut store), 1, "new rows are indexed at once");
+        assert_eq!(store.fill_search_index(2).expect("fill"), 2);
+        assert_eq!(store.fill_search_index(2).expect("fill"), 1);
+        assert_eq!(store.fill_search_index(2).expect("fill"), 0);
+        assert_eq!(search(&mut store), 3);
+        let epoch = store.epoch().expect("epoch");
+        drop(store);
+        let store = Store::open(&path).expect("reopen");
+        assert_eq!(store.epoch().expect("epoch"), epoch, "the epoch is kept");
+        assert_eq!(
+            store.fill_search_index(500).expect("fill"),
+            0,
+            "progress is kept"
         );
     }
 }
