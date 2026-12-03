@@ -115,18 +115,17 @@ impl Serving {
 }
 
 impl Core {
-    /// Whether the bot answers an offer for a fast link from `session` (FR-7.12): a person with
-    /// a certificate whose hello lists `hist2` and `p2p` and who receives a recorded channel
-    /// live. The other conditions (slots, a usable relay) are the driver's.
-    pub fn fast_may_connect(&self, session: u32) -> bool {
-        let Some(peer) = self.peers.get(&session) else {
-            return false;
-        };
+    /// The certificate hash of `session` when the bot answers its offer for a fast link
+    /// (FR-7.12): a person with a certificate whose hello lists `hist2` and `p2p` and who
+    /// receives a recorded channel live. The other conditions (slots, a usable relay) are the
+    /// endpoint's.
+    pub fn fast_requester_cert(&self, session: u32) -> Option<String> {
+        let peer = self.peers.get(&session)?;
         let recorded = super::recorded_channels(&self.config, &self.state);
-        Some(session) != self.state.session
+        let eligible = Some(session) != self.state.session
             && peer.fast_capable
-            && self.cert(session).is_some()
-            && peer.live.keys().any(|c| recorded.contains(c))
+            && peer.live.keys().any(|c| recorded.contains(c));
+        eligible.then(|| self.cert(session).map(str::to_owned))?
     }
 
     /// A requester opened a history stream. Refused while it has too many open or too many

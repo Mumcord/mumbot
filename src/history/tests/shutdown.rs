@@ -20,6 +20,15 @@ impl HistoryLink for Link {
         Ok(())
     }
 
+    async fn send_plugin(
+        &self,
+        _receivers: &[u32],
+        _data_id: &str,
+        _data: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn query_permissions(&self, _channel: u32) -> anyhow::Result<()> {
         Ok(())
     }
@@ -43,6 +52,7 @@ async fn stop_a_running_module(alive: bool) -> (i64, i64) {
         store,
         Link { alive },
         receiver,
+        None,
         async {
             let _ = stopped.await;
         },

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mumble_client_protocol::{
-    ConnectConfig, DisconnectReason, Event, Handle, PermissionDenied, ServerState, TextMessage,
-    TextTarget, User, connect, proto,
+    ClientIdentity, ConnectConfig, DisconnectReason, Event, Handle, PermissionDenied, ServerState,
+    TextMessage, TextTarget, User, connect, proto,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -76,15 +76,28 @@ impl BotConfig {
         }
     }
 
+    /// The bot's persistent client certificate (its identity on the server); `None` for the
+    /// `SuperUser` admin, which logs in with a password.
+    pub fn identity(&self) -> Result<Option<ClientIdentity>> {
+        if self.superuser {
+            return Ok(None);
+        }
+        self.load_identity().map(Some)
+    }
+
+    fn load_identity(&self) -> Result<ClientIdentity> {
+        let dir = self.data_dir.clone().unwrap_or_else(cert::default_dir);
+        let cert_name = self.cert_name.as_deref().unwrap_or(&self.name);
+        cert::load_or_create(&dir, cert_name)
+    }
+
     fn connect_config(&self) -> Result<ConnectConfig> {
         let (username, password, identity) = if self.superuser {
             let password = env::testenv_var("SUPERUSER_PASSWORD")
                 .context("SUPERUSER_PASSWORD is not set (environment or testenv/.env)")?;
             (SUPERUSER.to_owned(), Some(password), None)
         } else {
-            let dir = self.data_dir.clone().unwrap_or_else(cert::default_dir);
-            let cert_name = self.cert_name.as_deref().unwrap_or(&self.name);
-            let identity = cert::load_or_create(&dir, cert_name)?;
+            let identity = self.load_identity()?;
             let password = self
                 .password
                 .clone()

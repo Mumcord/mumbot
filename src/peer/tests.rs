@@ -1703,3 +1703,68 @@ async fn the_announcement_says_when_guests_get_no_token() {
     s.peer.on_event(hello(ALICE), Instant::now()).await;
     assert_eq!(s.link.take_sent()[0].1["reg"], true);
 }
+
+/// Ready, with the history module in the same process (spec 07, FR-7.15).
+async fn ready_with_history() -> (Setup, crate::history::LocalRelay) {
+    let (local, relay) = crate::history::local_relay();
+    let mut s = setup();
+    s.peer = s.peer.with_local_history(Some(local));
+    s.peer.check_status().await;
+    s.peer.on_event(hello(ALICE), Instant::now()).await;
+    s.link.take_sent();
+    (s, relay)
+}
+
+fn register_bot(s: &Setup) {
+    if let Some(users) = s.link.users.lock().expect("lock").as_mut() {
+        users.user_ids.insert(BOT, 99);
+    }
+}
+
+#[tokio::test]
+async fn a_history_pair_with_the_bot_itself_is_handed_to_its_history_module() {
+    let (mut s, mut relay) = ready_with_history().await;
+    // The announcement is there without a hello from the bot's own session.
+    let announced = relay.announcements.borrow().clone().expect("announcement");
+    assert!(matches!(
+        PeerMessage::decode(&announced),
+        Ok(PeerMessage::Relay(_))
+    ));
+    register_bot(&s);
+    s.peer
+        .on_event(request_for(ALICE, BOT, "hist"), Instant::now())
+        .await;
+    assert_eq!(
+        *s.relay.pair_uses.lock().expect("lock"),
+        vec![RelayUse::History]
+    );
+    let handed = relay.tokens.try_recv().expect("token handed over");
+    let Ok(PeerMessage::Token { a, b, .. }) = PeerMessage::decode(&handed) else {
+        panic!("a token");
+    };
+    assert_eq!((a, b), (ALICE, BOT));
+    let sent = s.link.take_sent();
+    assert_eq!(sent[0].0, vec![ALICE, BOT]);
+}
+
+#[tokio::test]
+async fn the_bot_itself_is_a_pair_end_only_for_history_and_only_when_eligible() {
+    let (mut s, mut relay) = ready_with_history().await;
+    let now = Instant::now();
+    // Registered-only relay, unregistered bot: refused like any guest (FR-7.16).
+    s.peer.on_event(request_for(ALICE, BOT, "hist"), now).await;
+    assert!(relay.tokens.try_recv().is_err());
+    register_bot(&s);
+    // Other uses never pair with the bot.
+    s.peer.on_event(request_for(ALICE, BOT, "img"), now).await;
+    assert!(relay.tokens.try_recv().is_err());
+    assert!(s.relay.pair_uses.lock().expect("lock").is_empty());
+    // Without the history module in the process, not even history.
+    let mut plain = ready().await;
+    register_bot(&plain);
+    plain
+        .peer
+        .on_event(request_for(ALICE, BOT, "hist"), Instant::now())
+        .await;
+    assert!(plain.relay.pair_uses.lock().expect("lock").is_empty());
+}

@@ -16,6 +16,7 @@ pub mod config;
 pub mod core;
 pub mod hash;
 pub mod images;
+pub mod link;
 pub mod proof;
 pub mod store;
 pub mod v2;
@@ -25,12 +26,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use mumble_client_protocol::{Event, ServerState, permissions};
-use tokio::sync::broadcast;
+use mumble_client_protocol::{ClientIdentity, Event, ServerState, permissions};
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub use config::HistoryConfig;
 
 use self::core::{Core, recorded_channels, unresolved};
+use self::link::{Fast, PEER_DATA_ID, SIGNAL_ID};
 use self::store::Store;
 use crate::Bot;
 
@@ -54,6 +56,13 @@ pub trait HistoryLink {
     fn state(&self) -> impl Future<Output = Option<ServerState>> + Send;
     /// Sends history sync plugin data.
     fn send(&self, receivers: &[u32], data: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+    /// Sends plugin data with another id (the fast link's signalling).
+    fn send_plugin(
+        &self,
+        receivers: &[u32],
+        data_id: &str,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Asks the server for the bot's own permissions in `channel`; the answer arrives as
     /// [`Event::PermissionsUpdated`].
     fn query_permissions(&self, channel: u32) -> impl Future<Output = Result<()>> + Send;
@@ -69,8 +78,38 @@ pub fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// What the fast link needs (spec 07, phase B): the bot's certificate, and the peer module when
+/// it runs in the same process.
+pub struct FastSetup {
+    pub identity: ClientIdentity,
+    pub local: Option<LocalRelay>,
+}
+
+/// The receiving ends of [`crate::peer::LocalHistory`] (FR-7.15).
+pub struct LocalRelay {
+    pub announcements: watch::Receiver<Option<Vec<u8>>>,
+    pub tokens: mpsc::Receiver<Vec<u8>>,
+}
+
+/// The two ends of the hand-over between the peer and the history module in one process.
+pub fn local_relay() -> (crate::peer::LocalHistory, LocalRelay) {
+    let (announced, announcements) = watch::channel(None);
+    // A few tokens at a time at most; the peer module logs one that does not fit.
+    let (token_sender, tokens) = mpsc::channel(16);
+    (
+        crate::peer::LocalHistory {
+            announcements: announced,
+            tokens: token_sender,
+        },
+        LocalRelay {
+            announcements,
+            tokens,
+        },
+    )
+}
+
 /// Runs `f` on the core off the async runtime: store calls block.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     core: &Arc<Mutex<Core>>,
     f: impl FnOnce(&mut Core) -> T + Send + 'static,
 ) -> Result<T> {
@@ -86,15 +125,30 @@ async fn blocking<T: Send + 'static>(
 /// Runs the module until `shutdown` completes or the bot's event stream ends; either way it
 /// stores the live time and closes the database first (FR-7.9). Subscribe `events` before the
 /// login, so the module sees everyone arrive. `tokens` are the channel passwords the bot logs
-/// in with; with any, locked channels need the password proof.
+/// in with; with any, locked channels need the password proof. With `fast` the bot accepts the
+/// fast link through a relay (FR-7.13).
 pub async fn run<L: HistoryLink>(
     config: HistoryConfig,
     tokens: Vec<String>,
     store: Store,
     link: L,
     mut events: broadcast::Receiver<Event>,
+    fast: Option<FastSetup>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    let max_requesters = config.max_requesters;
+    let (fast, local) = match fast {
+        Some(setup) => (
+            Some(Arc::new(Fast::new(&setup.identity, max_requesters, out))),
+            setup.local,
+        ),
+        None => (None, None),
+    };
+    let (mut announcements, mut own_tokens) = match local {
+        Some(local) => (Some(local.announcements), Some(local.tokens)),
+        None => (None, None),
+    };
     let core = Arc::new(Mutex::new(Core::new(config, tokens, store, now_millis())));
     blocking(&core, |core| core.prune(now_millis())).await?;
     let mut tick = tokio::time::interval(TICK);
@@ -122,7 +176,11 @@ pub async fn run<L: HistoryLink>(
     let mut synced = false;
     loop {
         tokio::select! {
-            event = events.recv() => match event {
+            event = events.recv() => {
+                if let (Some(fast), Ok(event)) = (&fast, &event) {
+                    on_fast_event(fast, &core, &link, event).await;
+                }
+                match event {
                 Ok(Event::TextMessage(message)) => {
                     // The own user (what the bot receives live) is only known in the state.
                     let Some(state) = link.state().await else { continue };
@@ -156,21 +214,27 @@ pub async fn run<L: HistoryLink>(
                     synced = false;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    return finish(&core, &link, synced && events.is_empty()).await;
+                    return finish(&core, &link, fast.as_deref(), synced && events.is_empty()).await;
                 }
-            },
+            }},
             // Requests still waiting in the event stream are not answered any more. The live
             // time is stored only with every event handled, as below for the regular check.
             () = &mut shutdown => {
-                return finish(&core, &link, synced && events.is_empty()).await;
+                return finish(&core, &link, fast.as_deref(), synced && events.is_empty()).await;
             }
             _ = tick.tick() => {
                 if !synced
                     && let Some(state) = link.state().await.filter(|s| s.session.is_some())
                 {
                     synced_at = now_millis();
+                    if let (Some(fast), Some(own)) = (&fast, state.session) {
+                        fast.logged_in(own);
+                    }
                     blocking(&core, move |core| core.resync(&state, synced_at)).await?;
                     synced = true;
+                }
+                if let Some(fast) = &fast {
+                    fast.tick();
                 }
                 let (queries, outgoing) = blocking(&core, |core| {
                     let now = now_millis();
@@ -191,6 +255,26 @@ pub async fn run<L: HistoryLink>(
                 }
             }
             _ = prune.tick() => blocking(&core, |core| core.prune(now_millis())).await?,
+            Some((receivers, data_id, data)) = outgoing.recv() => {
+                if let Err(error) = link.send_plugin(&receivers, data_id, data).await {
+                    tracing::warn!(%error, "history: signalling message not sent");
+                }
+            }
+            changed = changed(&mut announcements) => match (changed, &fast) {
+                (Some(Some(data)), Some(fast)) => fast.local_announcement(&data),
+                (Some(None), Some(fast)) => fast.local_announcement_gone(),
+                // The peer module ended; its relay is gone with it.
+                (None, Some(fast)) => {
+                    announcements = None;
+                    fast.local_announcement_gone();
+                }
+                _ => {}
+            },
+            Some(data) = next_token(&mut own_tokens) => {
+                if let Some(fast) = &fast {
+                    fast.local_token(&data);
+                }
+            }
             () = &mut checks => {}
             Some(at) = confirmations.recv() => {
                 // Only for the login the core describes: after it took that login over, and
@@ -204,9 +288,60 @@ pub async fn run<L: HistoryLink>(
     }
 }
 
-/// The bot stops: stores until when it received its channels live, if `live` and the server
-/// still answers (FR-6.3), and closes the database (FR-7.9).
-async fn finish<L: HistoryLink>(core: &Arc<Mutex<Core>>, link: &L, live: bool) -> Result<()> {
+/// Signalling, relay messages, leaves and reconnects for the fast link.
+async fn on_fast_event<L: HistoryLink>(
+    fast: &Arc<Fast>,
+    core: &Arc<Mutex<Core>>,
+    link: &L,
+    event: &Event,
+) {
+    match event {
+        Event::PluginData(data) if data.data_id == SIGNAL_ID || data.data_id == PEER_DATA_ID => {
+            let (Some(sender), Some(state)) = (data.sender, link.state().await) else {
+                return;
+            };
+            fast.on_plugin_data(core, sender, &data.data_id, &data.data, &state);
+        }
+        Event::UserRemoved { user, .. } => fast.left(user.session),
+        Event::Disconnected(_) => fast.disconnected(),
+        _ => {}
+    }
+}
+
+/// The next relay announcement of the peer module in this process: `Some(None)` when it has
+/// none, `None` when the module is gone; never ready without one.
+async fn changed(
+    announcements: &mut Option<watch::Receiver<Option<Vec<u8>>>>,
+) -> Option<Option<Vec<u8>>> {
+    match announcements {
+        Some(receiver) => match receiver.changed().await {
+            Ok(()) => Some(receiver.borrow_and_update().clone()),
+            Err(_) => None,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// The next own token the peer module in this process hands over; never ready without one.
+async fn next_token(tokens: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8>> {
+    match tokens {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The bot stops: closes the fast link's connections, stores until when it received its
+/// channels live, if `live` and the server still answers (FR-6.3), and closes the database
+/// (FR-7.9).
+async fn finish<L: HistoryLink>(
+    core: &Arc<Mutex<Core>>,
+    link: &L,
+    fast: Option<&Fast>,
+    live: bool,
+) -> Result<()> {
+    if let Some(fast) = fast {
+        fast.close_all();
+    }
     let confirmed = live
         && tokio::time::timeout(SHUTDOWN_ALIVE_TIMEOUT, link.alive())
             .await

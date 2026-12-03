@@ -470,15 +470,24 @@ fn streams_requesters_and_requests_are_limited() {
 #[test]
 fn only_mumcord_clients_with_hist2_and_p2p_in_a_recorded_channel_may_connect() {
     let mut bot = lobby_holder(unlimited());
-    assert!(!bot.core.fast_may_connect(CAROL), "no hello yet");
+    assert!(
+        bot.core.fast_requester_cert(CAROL).is_none(),
+        "no hello yet"
+    );
     bot.hello(CAROL, &["p2p"]);
-    assert!(!bot.core.fast_may_connect(CAROL));
+    assert!(bot.core.fast_requester_cert(CAROL).is_none());
     bot.hello(CAROL, &["hist2", "p2p"]);
-    assert!(bot.core.fast_may_connect(CAROL));
+    assert_eq!(
+        bot.core.fast_requester_cert(CAROL).as_deref(),
+        Some(CAROL_CERT)
+    );
     bot.carol(AFK, &[]);
-    assert!(!bot.core.fast_may_connect(CAROL), "AFK is not recorded");
+    assert!(
+        bot.core.fast_requester_cert(CAROL).is_none(),
+        "AFK is not recorded"
+    );
     // Without a certificate the link cannot be pinned.
     bot.join(GUEST, "Guest", LOBBY, &[]);
     bot.hello(GUEST, &["hist2", "p2p"]);
-    assert!(!bot.core.fast_may_connect(GUEST));
+    assert!(bot.core.fast_requester_cert(GUEST).is_none());
 }
