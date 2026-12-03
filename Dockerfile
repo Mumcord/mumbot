@@ -41,6 +41,8 @@ ENV MUMBOT_CONFIG=/config/bot.toml \
 USER 10001:10001
 VOLUME /data
 EXPOSE 8080
+# The history bot's direct mode (link = "direct" or "both") binds the UDP ports of
+# [history.direct]; publish them as UDP with the same numbers, e.g. -p 40000-40007:40000-40007/udp.
 # Assumes the default container port 8080 (http.listen = "0.0.0.0:8080").
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1

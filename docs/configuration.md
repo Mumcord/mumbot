@@ -144,8 +144,18 @@ and who gets it: [history.md](history.md).
 | `record_images` | `true` or `false` | `true` | | Messages with inline pictures are recorded; each picture is stored once (by its SHA-256) next to the messages. A picture may have up to 512 KiB and the text besides the pictures up to 8 KiB. `false`: only messages of at most 8 KiB in all are recorded, as before. |
 | `search` | `true` or `false` | `true` | | A full-text index of the recorded messages; Mumcord users can search the channels they may read ([history.md](history.md#search)). `false` keeps no index and refuses searches. |
 | `unconfirmed_deletion_days` | 1 to 365 | `30` | | A message hidden because someone other than its author passed on its deletion is erased after this many days without the author's confirmation ([history.md](history.md#edited-and-deleted-messages)). |
-| `link` | `"relay"` or `"off"` | `"relay"` | | The fast link for Mumcord 0.11 and newer (history sync v2): `"relay"` accepts connections through a mumpeer relay on the server that allows history; it opens no port. `"off"`: plugin data (v1) only. `"direct"` and `"both"` are not available yet. See [history.md](history.md#fast-link-through-the-relay). |
+| `link` | `"relay"`, `"direct"`, `"both"` or `"off"` | `"relay"` | | The fast link for Mumcord 0.11 and newer (history sync v2): `"relay"` accepts connections through a mumpeer relay on the server that allows history; it opens no port. `"direct"` accepts connections straight to the UDP ports of `[history.direct]`, which it then requires. `"both"` accepts either. `"off"`: plugin data (v1) only. See [history.md](history.md#fast-link-relay-and-direct). |
 | `max_requesters` | number | `8` | | How many people the bot serves over the fast link at the same time, 1 to 64. |
+
+### `[history.direct]`: direct connections
+
+Required when `link` is `"direct"` or `"both"`, ignored otherwise (but still checked). Setup,
+firewall and router guidance: [history.md](history.md#direct-connections).
+
+| Key | Type | Default | Environment | Meaning |
+| --- | --- | --- | --- | --- |
+| `addresses` | list of IP addresses | required | | The public addresses people reach the bot at, IPv4 and/or IPv6, 1 to 8. The bot announces exactly these, each with the port it bound, and never addresses it found itself. Behind a router: the router's public address. Not `0.0.0.0`, `::` or multicast; host names are not accepted. |
+| `ports` | port number or `"first-last"` | required | | The UDP port (`40000`) or port range (`"40000-40007"`) the bot binds from: the first free port for each accepted offer, closed again after 10 s without a connection. Each person connected directly holds one port, so make the range at least `max_requesters`. Open these ports for incoming UDP in the firewall, forward them on a router, publish them with the same numbers in Docker. |
 
 ## `[plugins]`: the plugins bot
 

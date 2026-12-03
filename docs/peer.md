@@ -228,7 +228,7 @@ official Mumble clients ignore. Each message is compact JSON of at most 1000 byt
 The relay carries traffic between the two users of a pair, so the bot only hands out tokens to
 people the server knows. Both users of a pair must be allowed.
 
-A history bot is one end of many pairs (use `hist`, [history.md](history.md#fast-link-through-the-relay)).
+A history bot is one end of many pairs (use `hist`, [history.md](history.md#fast-link-relay-and-direct)).
 Such a pair counts against the person who asked, not against the bot, and the history bot must be
 allowed like any user (registered, or in `allowed_groups`). When the history module runs in the
 same bot (`mumbot run` with `peer` and `history`), the peer bot creates pairs with itself for the

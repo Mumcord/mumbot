@@ -15,8 +15,8 @@ How long the bot keeps the chat is your choice, up to forever
 ([How long it is kept](#how-long-it-is-kept), spec:
 [`specs/07-history-v2-specification.md`](../specs/07-history-v2-specification.md)). Mumcord
 before 0.11.0 asks for at most 7 days and keeps working as before; newer versions load older
-messages page by page, and quickly over the [fast link](#fast-link-through-the-relay) when the
-server has a relay that allows it.
+messages page by page, and quickly over the [fast link](#fast-link-relay-and-direct) when the
+server has a relay that allows it or the operator opened a UDP port for direct connections.
 
 ## Run it
 
@@ -387,13 +387,28 @@ The bot answers like a Mumcord client, with Mumcord's rules (mumcord FR-1.60):
 Official Mumble clients never ask (they do not know history sync), so they see the bot as an
 ordinary user with a comment.
 
-## Fast link through the relay
+## Fast link: relay and direct
 
 Mumcord 0.11 and newer read the history of a bot that offers it over an encrypted peer-to-peer
 connection instead of plugin data (history sync v2): pages of 500 messages, up to 8 MB per
-answer, pictures included, instead of about 3 KB per second. The bot offers it with
-`link = "relay"`, the default, and announces it in its hello (feature `p2p`, next to `hist2`
-and `msgedit`, which it always announces).
+answer, pictures included, instead of about 3 KB per second. The bot announces it in its hello
+(feature `p2p`, next to `hist2` and `msgedit`, which it always announces) unless `link = "off"`.
+`link` says which ways the bot accepts:
+
+- `"relay"` (default, **easiest and recommended**): through a mumpeer relay on the server. The
+  bot needs no open port and no public address, and it works behind any home router or
+  container network.
+- `"direct"`: Mumcord connects straight to UDP ports the operator opened on the bot's machine.
+  Choose it when the machine has a public address ([Direct connections](#direct-connections)).
+- `"both"`: people whose Mumcord prefers the relay use the relay, people who allow direct
+  connections reach the bot directly, and a failed direct attempt can still fall back to the
+  relay.
+- `"off"`: plugin data only.
+
+Which way is used is decided by the person's own Mumcord connection setting; the bot only
+answers.
+
+### Through the relay
 
 **What it needs:** a [mumpeer](https://github.com/Mumcord/mumpeer) relay on the server, announced
 by a peer bot ([peer.md](peer.md)), whose use list allows history (`hist`). Easiest: run the peer
@@ -418,8 +433,9 @@ reports for each side.
 **How a connection comes about:** the person's Mumcord sends an offer through the Mumble server.
 The bot accepts it only when that person has a certificate, said in their hello that they speak
 history sync v2, currently receives a recorded channel and has no other attempt running, when one
-of the `max_requesters` slots (default 8) is free, and when a relay that allows history is
-announced. Otherwise it declines and Mumcord uses plugin data, after at most 5 seconds. The bot
+of the `max_requesters` slots (default 8) is free, and when a way is possible: a relay that
+allows history is announced, or direct mode is on and the person's setting allows direct
+connections. Otherwise it declines and Mumcord uses plugin data, after at most 5 seconds. The bot
 never starts a connection and never sends anything to an address someone names.
 
 **What it serves:** exactly what plugin data would serve the same person at that moment (the
@@ -432,8 +448,58 @@ per person: 4 open requests, 5 requests per second (burst 20), a request without
 the person leaves the server, when the bot reconnects and when it stops.
 
 `link = "off"` turns the fast link off: the bot then does not announce `p2p` and answers over
-plugin data only (v1 pages, and v2 search and changes on `mumcord.history2`). Direct connections without a relay (`"direct"`, `"both"`) need an
-addition to Mumcord's connection library first and are not available yet.
+plugin data only (v1 pages, and v2 search and changes on `mumcord.history2`).
+
+### Direct connections
+
+With `link = "direct"` or `"both"` the bot needs a `[history.direct]` section; it refuses to
+start without one. You name the addresses people reach the bot at and the UDP ports it may use:
+
+```toml
+[history]
+channels = ["Lobby"]
+link = "direct"                       # or "both" to accept the relay too
+
+[history.direct]
+addresses = ["203.0.113.5", "2001:db8::5"]   # the bot's public IPv4 and/or IPv6 address
+ports = "40000-40007"                        # UDP port range (or one port: 40000)
+```
+
+**What the bot does:** for each accepted offer it binds the first free port of the range,
+announces exactly the configured addresses with that port and waits 10 seconds for the person's
+Mumcord to connect. It never announces addresses it found itself, never asks a router for a port
+mapping and never connects to anyone: it only accepts. A port is therefore open only while a
+person who is logged in on the Mumble server and receives a recorded channel has asked for a
+connection, and only that person's certificate can complete the handshake on it. If nobody
+connects within 10 seconds, the port is closed again. A connected person keeps their port until
+the connection ends (after 60 seconds without requests, when they leave, or when the bot
+reconnects or stops). When every port of the range is in use, the bot offers only the relay
+(with `"both"`) or declines, and Mumcord uses plugin data.
+
+**How many ports:** each person connected directly holds one port, so the range is the number of
+people who can be connected directly at the same time. Make it at least `max_requesters`
+(default 8): `"40000-40007"` is plenty for a community server. A single port works too, for one
+person at a time.
+
+**Firewall and network:**
+
+- Open the UDP port range in the firewall for incoming traffic (for example
+  `ufw allow 40000:40007/udp`, or the security group of a cloud server). TCP is not needed.
+- The machine has a public address: name it in `addresses`. Name the IPv6 address as well if the
+  machine has one; Mumcord tries every address it can reach.
+- Behind a home router (NAT): forward the same UDP ports to the bot's machine and name the
+  router's **public** address, not the machine's local one. A home address that changes needs the
+  config updated each time, so the relay is the better choice there.
+- In Docker, publish the range as UDP with the same numbers inside and outside:
+  `-p 40000-40007:40000-40007/udp` (or under `ports:` in compose). The ports are bound inside the
+  container, so a different outside number would be announced wrongly.
+- Mumcord 0.11 and newer reach the bot directly when their connection setting allows direct
+  connections ("direct first, relay as fallback", "relay first" when no relay is available, or
+  "direct only"). With "relay only" they use the relay or plugin data.
+
+**What people see:** direct mode shows the bot's address to the people who connect to it. That
+is the address of a server you run on purpose, so nothing private is revealed. People's own
+addresses are shown to the bot only when their own Mumcord setting allows direct connections.
 
 ### Locked channels
 
@@ -488,7 +554,7 @@ for messages after the clear and drops anything older, so the bot's copy cannot 
 messages back to that person. Mumcord has no message editing or deletion over the network, so
 there are no edits or deletions for the bot to follow.
 
-On the [fast link](#fast-link-through-the-relay) the same proof is asked for the reference list.
+On the [fast link](#fast-link-relay-and-direct) the same proof is asked for the reference list.
 Because the messages and pictures are then fetched with separate requests, a valid proof is
 remembered for that person and channel for 60 seconds and ends when they leave the channel;
 without a fresh proof those requests are refused as locked.

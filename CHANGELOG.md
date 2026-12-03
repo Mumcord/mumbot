@@ -91,9 +91,19 @@ All notable changes to Mumbot are listed here. The format follows
   stored once in the database and sent over the fast link only to people who were sent the
   message. New key `record_images` (default `true`). Over plugin data nothing changes: messages
   with more than 8 KB, pictures included, still travel only over the fast link.
+- History module: direct connections for the fast link. With `link = "direct"` (or `"both"`,
+  relay and direct) and the new section `[history.direct]` (the bot's public `addresses` and a
+  UDP port or range in `ports`), Mumcord 0.11 and newer whose connection setting allows direct
+  connections reach the bot straight on its own port, without a relay. The bot binds a port of
+  the range only after an accepted offer, announces exactly the configured addresses, never dials
+  anyone and never asks a router for a port mapping; a port without a connection closes after
+  10 seconds, and only the asking person's certificate can connect. Docs: firewall, router and
+  Docker guidance in `docs/history.md`, "Direct connections".
 
 ### Changed
 
+- `mumcord-p2p` is pinned to a newer commit of Mumcord's 0.11 branch (the options for direct
+  mode), and `mumble-client-protocol` follows it to 0.3 so both use the same client identity.
 - **Upgrade note (history, retention):** nothing changes for a bot whose config is not edited.
   It keeps 7 days and 5000 messages per channel, and a request that reaches further back (new
   Mumcord versions ask from the beginning, `from = 0`) is answered with what lies inside the

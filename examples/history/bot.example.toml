@@ -36,8 +36,17 @@ database = "/data/history.sqlite3"
 # of at most 8 KB in all, as before.
 # record_images = true
 # The fast link for Mumcord 0.11 and newer, through a mumpeer relay on the server that allows
-# history (docs/history.md, "Fast link through the relay"). Needs no open port. "off" = plugin
-# data only.
+# history (docs/history.md, "Fast link: relay and direct"). Needs no open port. "direct" or
+# "both" also accept direct connections on the UDP ports of [history.direct] below. "off" =
+# plugin data only.
 # link = "relay"
 # People served over the fast link at the same time.
 # max_requesters = 8
+
+# Direct connections (link = "direct" or "both"): the bot's public addresses and the UDP ports it
+# may bind, one per person connected directly. Open the ports for incoming UDP in the firewall;
+# behind a router forward them and name the router's public address; in Docker publish them with
+# the same numbers (docker-compose.yml). See docs/history.md, "Direct connections".
+# [history.direct]
+# addresses = ["203.0.113.5"]
+# ports = "40000-40007"
