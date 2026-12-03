@@ -241,9 +241,12 @@ fn is_cert_hash(value: &str) -> bool {
 }
 
 impl Core {
-    /// How far back a gap may reach: the retention, at most what holders answer for.
+    /// How far back a gap may reach: the retention, at most what holders answer for (FR-7.8:
+    /// 7 days also when the retention is longer or unlimited).
     fn reach_ms(&self) -> i64 {
-        (i64::from(self.config.retention_days) * 24 * 60 * 60 * 1000).min(MAX_AGE_MS)
+        self.config
+            .retention_ms()
+            .map_or(MAX_AGE_MS, |keep| keep.min(MAX_AGE_MS))
     }
 
     /// The server answered a ping at `now`: the bot received its live channels until then
@@ -539,7 +542,7 @@ impl Core {
             key,
             from - margin,
             to.saturating_add(margin),
-            self.config.max_messages_per_channel,
+            self.config.max_messages().unwrap_or(u32::MAX),
         );
         let mut known = Known::default();
         match rows {
@@ -807,9 +810,8 @@ impl Core {
             }
         }
         if !accepted.is_empty()
-            && let Err(error) = self
-                .store
-                .trim_channel(&job.key, self.config.max_messages_per_channel)
+            && let Some(max) = self.config.max_messages()
+            && let Err(error) = self.store.trim_channel(&job.key, max)
         {
             tracing::warn!(%error, "history: trimming a channel failed");
         }

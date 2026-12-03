@@ -315,21 +315,72 @@ impl Store {
     }
 
     /// Deletes messages sent before `before` and, per channel, all but the newest
-    /// `max_per_channel`. Returns how many were deleted.
-    pub fn prune(&self, before: i64, max_per_channel: u32) -> Result<usize> {
-        let old = self
-            .conn
-            .execute("DELETE FROM message WHERE sent_at < ?1", [before])?;
-        let excess = self.conn.execute(
-            "DELETE FROM message WHERE id IN (
-                 SELECT id FROM (
-                     SELECT id, ROW_NUMBER() OVER (
-                         PARTITION BY channel ORDER BY sent_at DESC, id DESC) AS newer
-                     FROM message)
-                 WHERE newer > ?1)",
-            [max_per_channel],
-        )?;
+    /// `max_per_channel`; `None` skips that part (FR-7.1). Returns how many were deleted.
+    pub fn prune(&self, before: Option<i64>, max_per_channel: Option<u32>) -> Result<usize> {
+        let old = match before {
+            Some(before) => self
+                .conn
+                .execute("DELETE FROM message WHERE sent_at < ?1", [before])?,
+            None => 0,
+        };
+        let excess = match max_per_channel {
+            Some(max) => self.conn.execute(
+                "DELETE FROM message WHERE id IN (
+                     SELECT id FROM (
+                         SELECT id, ROW_NUMBER() OVER (
+                             PARTITION BY channel ORDER BY sent_at DESC, id DESC) AS newer
+                         FROM message)
+                     WHERE newer > ?1)",
+                [max],
+            )?,
+            None => 0,
+        };
         Ok(old + excess)
+    }
+
+    /// The size of the database's live data in bytes: pages in use times the page size. Pages
+    /// freed by deletions do not count, although the file keeps them until a `VACUUM`.
+    pub fn live_bytes(&self) -> Result<u64> {
+        let pragma = |name: &str| -> Result<u64> {
+            let value: i64 = self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))?;
+            Ok(value.unsigned_abs())
+        };
+        let used = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
+        Ok(used * pragma("page_size")?)
+    }
+
+    /// Applies the size cap (FR-7.5): when the live data exceeds `cap` bytes, deletes the
+    /// oldest messages of the whole database, across all channels, until it is below 90 % of
+    /// the cap. Returns how many were deleted.
+    pub fn shrink_below(&self, cap: u64) -> Result<usize> {
+        let mut size = self.live_bytes()?;
+        if size <= cap {
+            return Ok(0);
+        }
+        let target = cap / 10 * 9;
+        let mut deleted = 0;
+        while size >= target {
+            let rows: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM message", [], |row| row.get(0))?;
+            if rows == 0 {
+                break;
+            }
+            // Estimated from the average size of a message; the next round corrects it,
+            // because messages differ in size and pages are freed only when they are empty.
+            let share =
+                u128::from(rows.unsigned_abs()) * u128::from(size - target) / u128::from(size);
+            let batch = i64::try_from(share).unwrap_or(i64::MAX).max(1);
+            deleted += self.conn.execute(
+                "DELETE FROM message WHERE id IN (
+                     SELECT id FROM message ORDER BY sent_at, id LIMIT ?1)",
+                [batch],
+            )?;
+            size = self.live_bytes()?;
+        }
+        Ok(deleted)
     }
 
     /// Deletes all but the newest `max` messages of `channel`.
@@ -416,7 +467,7 @@ mod tests {
             store.insert(&record("Raid", at * 10, "y")).expect("insert");
         }
         // Age: 10 goes in both channels; count: Lobby and Raid keep their newest 3.
-        assert_eq!(store.prune(20, 3).expect("prune"), 2 + 2);
+        assert_eq!(store.prune(Some(20), Some(3)).expect("prune"), 2 + 2);
         for channel in ["Lobby", "Raid"] {
             let left: Vec<i64> = store
                 .messages_between(channel, 0, 100, 100)
@@ -429,6 +480,104 @@ mod tests {
         assert_eq!(store.trim_channel("Lobby", 1).expect("trim"), 2);
         assert_eq!(store.range_summary("Lobby", 0, 100).expect("s").count, 1);
         assert_eq!(store.range_summary("Raid", 0, 100).expect("s").count, 3);
+    }
+
+    #[test]
+    fn unlimited_retention_skips_the_matching_part() {
+        let filled = || {
+            let store = Store::in_memory().expect("store");
+            for at in 1..=5 {
+                store
+                    .insert(&record("Lobby", at * 10, "x"))
+                    .expect("insert");
+            }
+            store
+        };
+        let left = |store: &Store| store.range_summary("Lobby", 0, 100).expect("s").count;
+        let store = filled();
+        assert_eq!(store.prune(None, None).expect("prune"), 0);
+        assert_eq!(left(&store), 5);
+        // No time limit: only the count applies, however old the messages are.
+        assert_eq!(store.prune(None, Some(2)).expect("prune"), 3);
+        assert_eq!(left(&store), 2);
+        // No count limit: only the age applies.
+        let store = filled();
+        assert_eq!(store.prune(Some(30), None).expect("prune"), 2);
+        assert_eq!(left(&store), 3);
+    }
+
+    #[test]
+    fn the_size_cap_removes_the_oldest_messages_across_channels() {
+        let store = Store::in_memory().expect("store");
+        let body = "x".repeat(1024);
+        // Raid holds the oldest half, Lobby the newest: the cap must not spare a channel.
+        for at in 1..=2000 {
+            let channel = if at <= 1000 { "Raid" } else { "Lobby" };
+            store.insert(&record(channel, at, &body)).expect("insert");
+        }
+        let before = store.live_bytes().expect("size");
+        assert!(before > 2 * 1024 * 1024, "{before}");
+        assert_eq!(store.shrink_below(before).expect("under the cap"), 0);
+
+        let cap = 1024 * 1024;
+        let deleted = store.shrink_below(cap).expect("shrink");
+        let after = store.live_bytes().expect("size");
+        assert!(after < cap / 10 * 9, "{after} is below 90 % of the cap");
+        let raid = store.range_summary("Raid", 0, i64::MAX).expect("s");
+        let lobby = store.range_summary("Lobby", 0, i64::MAX).expect("s");
+        assert_eq!(raid.count, 0, "the older channel went first");
+        assert_eq!(lobby.newest, Some(2000), "the newest messages stay");
+        assert_eq!(deleted as u64 + lobby.count, 2000);
+        // Exactly the oldest went: what is left is one unbroken run up to the newest.
+        assert_eq!(
+            lobby.oldest,
+            Some(2001 - i64::try_from(lobby.count).expect("count"))
+        );
+        assert!(
+            lobby.count > 300,
+            "no more than needed: {} left",
+            lobby.count
+        );
+        assert_eq!(store.shrink_below(cap).expect("again"), 0);
+    }
+
+    #[test]
+    fn a_cap_nothing_can_reach_ends_with_an_empty_table() {
+        let store = Store::in_memory().expect("store");
+        store.insert(&record("Lobby", 1, "x")).expect("insert");
+        assert_eq!(store.shrink_below(1).expect("shrink"), 1);
+    }
+
+    #[test]
+    fn range_reads_use_the_index_however_far_back_they_reach() {
+        let store = Store::in_memory().expect("store");
+        let plan = |sql: &str| -> String {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan");
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("rows");
+            rows.map(|r| r.expect("row")).collect::<Vec<_>>().join("; ")
+        };
+        // A page of a request from 0: walks the index from the newest end and stops at the
+        // limit, without a sort.
+        let page = plan(
+            "SELECT id FROM message WHERE channel = 'Lobby' AND sent_at >= 0 AND sent_at < 9
+             ORDER BY sent_at DESC, id DESC LIMIT 500",
+        );
+        assert!(page.contains("INDEX message_channel_time"), "{page}");
+        assert!(!page.contains("TEMP B-TREE"), "{page}");
+        // The summary never touches the message rows.
+        let summary = plan(
+            "SELECT COUNT(*), MIN(sent_at), MAX(sent_at) FROM message
+             WHERE channel = 'Lobby' AND sent_at >= 0 AND sent_at < 9",
+        );
+        assert!(
+            summary.contains("COVERING INDEX message_channel_time"),
+            "{summary}"
+        );
     }
 
     #[cfg(unix)]

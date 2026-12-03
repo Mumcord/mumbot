@@ -40,7 +40,8 @@ mod backfill;
 
 pub use backfill::{RETRY_PLAN_MS, ROUND_SPACING_MS, SKEW_MS, acceptable, is_due, open_gap};
 
-/// How far back an answer reaches (mumcord FR-1.60).
+/// How far back the backfill asks and a Mumcord client answers (mumcord FR-1.60). The bot's own
+/// answers reach down to the floor of its config instead (FR-7.3).
 pub const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// An answer whose hash list was not followed by `get` within this time is dropped.
 const SERVE_TTL_MS: i64 = 60_000;
@@ -296,28 +297,45 @@ impl Core {
         let records = records_for(&self.config, message, state, now);
         let mut written = 0;
         for record in &records {
-            let stored = self.store.insert(record).and_then(|()| {
-                self.store
-                    .trim_channel(&record.channel, self.config.max_messages_per_channel)
-            });
+            let stored = self
+                .store
+                .insert(record)
+                .and_then(|()| self.trim(&record.channel));
             match stored {
-                Ok(_) => written += 1,
+                Ok(()) => written += 1,
                 Err(error) => tracing::warn!(%error, "history: storing a message failed"),
             }
         }
         written
     }
 
-    /// Applies the retention (FR-4.7).
+    /// Cuts `channel` to its newest `max_messages_per_channel`, unless that is unlimited.
+    fn trim(&self, channel: &str) -> anyhow::Result<()> {
+        if let Some(max) = self.config.max_messages() {
+            self.store.trim_channel(channel, max)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the retention (FR-4.7, FR-7.1) and then the size cap (FR-7.5).
     pub fn prune(&mut self, now: i64) {
-        let before = now - i64::from(self.config.retention_days) * 24 * 60 * 60 * 1000;
-        match self
-            .store
-            .prune(before, self.config.max_messages_per_channel)
-        {
+        let before = self.config.retention_ms().map(|keep| now - keep);
+        match self.store.prune(before, self.config.max_messages()) {
             Ok(0) => {}
             Ok(deleted) => tracing::info!(deleted, "history: retention removed old messages"),
             Err(error) => tracing::warn!(%error, "history: applying the retention failed"),
+        }
+        let Some(cap) = self.config.max_database_bytes() else {
+            return;
+        };
+        match self.store.shrink_below(cap) {
+            Ok(0) => {}
+            Ok(deleted) => tracing::warn!(
+                deleted,
+                max_database_mb = self.config.max_database_mb,
+                "history: the database was over max_database_mb, removed its oldest messages"
+            ),
+            Err(error) => tracing::warn!(%error, "history: applying the size cap failed"),
         }
     }
 
@@ -420,7 +438,8 @@ impl Core {
             return None;
         }
         let to = to.min(since).min(now);
-        let from = from.max(now - MAX_AGE_MS);
+        // The floor is the same for everyone and for every kind of request (FR-7.3).
+        let from = self.config.floor(now).map_or(from, |floor| from.max(floor));
         if from >= to {
             return None;
         }

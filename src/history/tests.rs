@@ -42,6 +42,8 @@ fn config(channels: &[&str], exclude: &[&str]) -> HistoryConfig {
             .collect(),
         retention_days: 7,
         max_messages_per_channel: 5000,
+        read_back_days: 0,
+        max_database_mb: 0,
         database: None,
         backfill: true,
     }
@@ -199,9 +201,13 @@ struct Holder {
 
 impl Holder {
     fn new() -> Self {
+        Self::with(config(&["Lobby", "Raid"], &[]))
+    }
+
+    fn with(config: HistoryConfig) -> Self {
         let mut holder = Self {
             core: Core::new(
-                config(&["Lobby", "Raid"], &[]),
+                config,
                 Vec::new(),
                 Store::in_memory().expect("store"),
                 START,
@@ -679,9 +685,13 @@ const TOKEN: &str = "s3cret";
 /// A bot with the password of the locked Raid, one message there, and Carol (with a
 /// certificate) inside Raid.
 fn token_holder() -> Holder {
+    token_holder_with(config(&["Lobby", "Raid"], &[]))
+}
+
+fn token_holder_with(config: HistoryConfig) -> Holder {
     let mut bot = Holder::new();
     bot.core = Core::new(
-        config(&["Lobby", "Raid"], &[]),
+        config,
         vec![TOKEN.to_owned()],
         Store::in_memory().expect("store"),
         START,
@@ -865,3 +875,4 @@ fn open_channels_need_no_proof_even_with_tokens() {
 }
 
 mod backfill;
+mod retention;
