@@ -670,3 +670,162 @@ async fn after_downtime_the_bot_reads_change_lists_and_trusts_only_the_author() 
     let _ = carol.disconnect().await;
     let _ = alice.disconnect().await;
 }
+
+#[tokio::test]
+#[ignore = "needs testenv and MUMBOT_LIVE=1"]
+async fn the_dishonest_holder_of_the_tester_serves_invented_records() {
+    use mumbot::history::wire::{self, Packet};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (alice_name, carol_name, forger) = (unique("alice"), unique("carol"), unique("forger"));
+    let alice = Bot::connect(client(dir.path(), &alice_name))
+        .await
+        .expect("alice");
+    alice.join("Lobby").await.expect("alice joins Lobby");
+    let carol = Bot::connect(client(dir.path(), &carol_name))
+        .await
+        .expect("carol");
+    carol.join("Lobby").await.expect("carol joins Lobby");
+    let mut events = carol.subscribe();
+    let lobby = carol.channel_id("Lobby").expect("Lobby");
+    let sent_at = now_millis();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mumbot"))
+        .env("MUMBOT_DATA", dir.path())
+        .args(["--port", &env::test_port().to_string()])
+        .args(["--name", &forger, "script"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the tester");
+    let script = format!(
+        "join Lobby\nhistory-forge --author {alice_name} --seconds 30 \
+         --record '{{\"text\": \"hello\", \"sent_at\": {sent_at}}}' \
+         --record '{{\"text\": \"teh\", \"sent_at\": {sent_at}, \"edit\": \"forged\"}}'\n"
+    );
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(script.as_bytes()).await.expect("script");
+    drop(stdin);
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+
+    // The forger greets everyone with `hist2` once it serves.
+    let holder = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::PluginData(data)) = events.recv().await
+                && data.data_id == mumbot::peer::wire::HELLO_ID
+                && String::from_utf8_lossy(&data.data).contains("hist2")
+                && let Some(sender) = data.sender
+            {
+                return sender;
+            }
+        }
+    })
+    .await
+    .expect("the forger says hello");
+    assert_eq!(holder, session_of(&carol, &forger));
+
+    // A holder of the round with nothing to offer.
+    let areq = Packet::AvailabilityRequest {
+        req: 9,
+        channel: lobby,
+        from: 0,
+        to: now_millis(),
+    };
+    carol
+        .handle()
+        .send_plugin_data(&[holder], wire::DATA_ID, wire::encode(&areq))
+        .expect("areq");
+    let offer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Event::PluginData(data)) = events.recv().await
+                && data.sender == Some(holder)
+                && data.data_id == wire::DATA_ID
+                && let Ok(packet) = wire::decode(&data.data)
+            {
+                return packet;
+            }
+        }
+    })
+    .await
+    .expect("avail");
+    assert!(
+        matches!(
+            offer,
+            Packet::Availability {
+                req: 9,
+                count: 0,
+                ..
+            }
+        ),
+        "{offer:?}"
+    );
+
+    // Its change list: invented records in Alice's name.
+    let Answer::Changes { records, .. } = ask(
+        &carol,
+        &mut events,
+        holder,
+        1,
+        &Request::Changes {
+            channel: lobby,
+            since: None,
+            limit: 100,
+        },
+    )
+    .await
+    else {
+        panic!("changes expected");
+    };
+    let alice_cert = alice
+        .state()
+        .own_user()
+        .and_then(|u| u.cert_hash.clone())
+        .expect("certificate");
+    let key = |text: &str| {
+        ref_key(&Content {
+            channel: "Lobby",
+            sender_name: &alice_name,
+            sender_cert_hash: Some(&alice_cert),
+            sent_at,
+            body: text,
+        })
+    };
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        (
+            records[0].what.clone(),
+            records[0].m.k,
+            records[0].by.clone()
+        ),
+        (ChangeWhat::Delete, key("hello"), alice_cert.clone())
+    );
+    assert_eq!(
+        (records[1].what.clone(), records[1].m.k),
+        (
+            ChangeWhat::Edit {
+                body: Some("forged".to_owned())
+            },
+            key("teh")
+        )
+    );
+    let served = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.starts_with("served changes to") {
+                return line;
+            }
+        }
+        String::new()
+    })
+    .await
+    .expect("output");
+    assert_eq!(served, format!("served changes to {carol_name}"));
+
+    let _ = child.kill().await;
+    let _ = carol.disconnect().await;
+    let _ = alice.disconnect().await;
+}
