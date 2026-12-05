@@ -84,7 +84,9 @@ joined and within `read_back_days`. Queries are never logged or stored, a search
 seconds and has its own rate limit. Edits and deletions are carried out only when they come from
 the author's own certificate as the server reports it; a deleted message leaves only a marker
 without text or name, and the bot serves only changes it verified itself. It cannot recall a
-message from people who already saw it.
+message from people who already saw it. Reactions count only as the sender's own (the
+certificate the server reports), never from guests, and are served only to people who may read
+the message; the log names no emoji, message or person.
 
 ## The direct port
 

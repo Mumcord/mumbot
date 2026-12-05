@@ -264,6 +264,46 @@ sent itself (`mumbot msg-edit --text HTML --sent-at <ms> [--edit HTML] --to NAME
 plays a dishonest history holder that serves invented change records of someone's messages
 (`mumbot history-forge --author NAME --record JSON …`, see [cli.md](cli.md)).
 
+## Reactions
+
+Mumcord lets people react to messages with emoji. Their Mumcord tells the others with a
+reaction notice (plugin data `mumcord.react`; the bot's hello lists `react`), and the bot
+records the reactions in the channels it records, so Mumcord users who were away see them later.
+
+- **Only the sender's own reaction**: a notice never names who reacted; it is always the person
+  whose certificate the server reports for the sender. So nobody can add or remove a reaction in
+  someone else's name. Guests without a certificate are never recorded. Private chats never
+  reach the bot.
+- **Checks**: a reaction must be exactly one emoji in its fully-qualified form (the emoji list
+  of Unicode's Emoji 18.0, as in Mumcord). A message takes at most 20 different emoji, one person
+  at most 10 on one message. Notices beyond 2 per second per person (a burst of 20) are dropped.
+  Everything refused is counted, never shown; the log names only the kind of refusal, never an
+  emoji, a message, a name or a certificate.
+- **Kept with the message**: a reaction names its message as originally sent, so it stays when
+  the message is edited. Reactions go with their message (retention, count limit, size cap), and
+  after 90 days if their message never reached the bot. A removed reaction is remembered for 90
+  days, so an older "added" that arrives late cannot bring it back; of two changes the later
+  wins, on a tie "removed".
+- **Deleted messages**: when the author deletes a message, its reactions and their records go
+  with it, and reactions that arrive later for it are dropped.
+- **Served with `changes`**: every reaction state the bot stores is a `react` record in its
+  change log, sharing the sequence numbers of edits and deletions. Reaction records go only to
+  people whose hello lists `react` (older Mumcord versions never see them) and, like messages,
+  only for messages they may read from the bot (the read-back limit and the access rules of
+  [Who gets the history](#who-gets-the-history)). In an answer that holds reaction records,
+  every record carries the same entries (`q, t, m, at, by, rev, qk, b, e, on`; `null` where one
+  does not apply), as Bovnar lists need.
+- **Only first-hand**: after downtime the bot takes a reaction from someone's change list only
+  when it is their own; what they pass on about other people's reactions is used for nothing and
+  never served.
+- **Nowhere else**: messages are served without their reactions everywhere (history sync v1 and
+  v2 messages, search); reactions travel only as `react` records.
+
+For tests, the tester build reacts and unreacts live, also with floods and invalid emoji
+(`mumbot react --text HTML --sent-at <ms> --emoji E … [--author NAME] [--remove] [--count N]
+--to NAME`), and its dishonest holder serves invented reaction records (`"react"` in a
+`history-forge` record, see [cli.md](cli.md)).
+
 ## Filling gaps after downtime
 
 While the bot is offline (maintenance, crash, network loss), people keep chatting and the bot
@@ -360,7 +400,8 @@ The notice states the real limits of your config:
 | `record_images` on (default) | in addition, after the limits: "Pictures posted in the chat are stored with the messages." |
 | `read_back_days` set | in addition: "People who join can read the last 14 days." |
 
-Unless `backfill = false`, it also says that after downtime the bot asks Mumcord users who share
+It also says that Mumcord users' emoji reactions in these channels are recorded too. Unless
+`backfill = false`, it also says that after downtime the bot asks Mumcord users who share
 their history for the messages it missed in these channels. The notice cannot be configured
 away. Choose a name that makes the purpose obvious, such as
 "History".

@@ -1,7 +1,8 @@
-//! History test commands: author a change notice like a Mumcord client, act as a dishonest
-//! history holder that serves invented change records (Mumcord spec 21, MB-21.12, AC-21.19),
-//! and carry out a change on a history bot's database file (spec 07 FR-7.62, for AC-7.14 and
-//! Mumcord's AC-16.21). The main build has none of them.
+//! History test commands: author a change notice like a Mumcord client, react and unreact live
+//! (also floods and invalid emoji; Mumcord spec 27 MB-27.10), act as a dishonest history holder
+//! that serves invented change and reaction records (Mumcord spec 21 MB-21.12, AC-21.19; spec
+//! 27 MB-27.10), and carry out a change on a history bot's database file (spec 07 FR-7.62, for
+//! AC-7.14 and Mumcord's AC-16.21). The main build has none of them.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use mumbot::history::core::{DATA_ID2, HIST2_FEATURE, channel_key};
 use mumbot::history::hash::{Content, ref_key};
 use mumbot::history::msgedit::{self, Change, MessageRef, Notice};
 use mumbot::history::now_millis;
+use mumbot::history::react::{self, Action};
 use mumbot::history::slices::{Assembled, Slicing};
 use mumbot::history::store::{Change as StoreChange, ChangeKind, Store, Trust};
 use mumbot::history::v2::{self, Answer, ChangeRecord, ChangeWhat, DenyReason, Request};
@@ -52,9 +54,39 @@ pub enum Command {
         #[arg(long, required = true)]
         to: Vec<String>,
     },
-    /// Act as a dishonest history holder for a while: announce `hist2`, offer nothing to
-    /// history requests and answer every `changes` request for the channel with invented
-    /// records of the author's messages. Prints `served changes to <name>` per answer.
+    /// Send reaction notices (`mumcord.react`) for a channel message, to the named users only:
+    /// one per emoji, `--count` times each, without pacing (floods) and without checking the
+    /// emoji (invalid ones).
+    React {
+        /// The channel the message went to (default: the current one).
+        #[arg(long)]
+        channel: Option<String>,
+        /// The message's author by user name (default: this bot); must be online.
+        #[arg(long)]
+        author: Option<String>,
+        /// The HTML of the message as it was originally sent.
+        #[arg(long)]
+        text: String,
+        /// When the message was sent, Unix milliseconds by this machine's clock.
+        #[arg(long)]
+        sent_at: i64,
+        /// The emoji; repeat for several.
+        #[arg(long = "emoji", required = true)]
+        emoji: Vec<String>,
+        /// Remove the reactions instead of adding them.
+        #[arg(long)]
+        remove: bool,
+        /// How often each notice is sent.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// Receivers by name; repeat for several.
+        #[arg(long, required = true)]
+        to: Vec<String>,
+    },
+    /// Act as a dishonest history holder for a while: announce `hist2` (and `react` when a
+    /// record is a reaction), offer nothing to history requests and answer every `changes`
+    /// request for the channel with invented records of the author's messages. Prints
+    /// `served changes to <name>` per answer.
     HistoryForge {
         /// The channel whose change list is invented (default: the current one).
         #[arg(long)]
@@ -64,7 +96,9 @@ pub enum Command {
         author: String,
         /// One invented record as JSON: `{"text": "<original HTML>", "sent_at": <ms>}` and
         /// optionally `"edit": "<new HTML>"` (without it a deletion), `"rev"` (default 1) and
-        /// `"at"` (when the change was made, default now). Repeat for several.
+        /// `"at"` (when the change was made, default now). With `"react": "<emoji>"` it is a
+        /// reaction instead, by `"by": "<user name>"` (default the author, online with a
+        /// certificate), added unless `"on": false`. Repeat for several.
         #[arg(long = "record", required = true)]
         records: Vec<String>,
         /// How long to serve, in seconds.
@@ -152,6 +186,7 @@ pub async fn run(bot: &Bot, command: Command) -> Result<()> {
             records,
             seconds,
         } => forge(bot, channel.as_deref(), &author, &records, seconds).await,
+        command @ Command::React { .. } => react(bot, command),
         command => msg_edit(bot, command),
     }
 }
@@ -165,16 +200,21 @@ struct Forged {
     edit: Option<String>,
     rev: Option<u32>,
     at: Option<i64>,
+    react: Option<String>,
+    by: Option<String>,
+    on: Option<bool>,
 }
 
 /// The change records `forged` describes, of messages of the author `name` with the
-/// certificate `cert` in the channel `key`, numbered from 1.
+/// certificate `cert` in the channel `key`, numbered from 1. `reactor` gives the certificate of
+/// a reactor named in a record.
 fn forged_records(
     forged: &[String],
     key: &str,
     name: &str,
     cert: &str,
     now: i64,
+    reactor: impl Fn(&str) -> Result<String>,
 ) -> Result<Vec<ChangeRecord>> {
     forged
         .iter()
@@ -182,12 +222,35 @@ fn forged_records(
         .map(|(json, q)| {
             let forged: Forged =
                 serde_json::from_str(json).with_context(|| format!("--record {json}"))?;
+            let (what, by) = match forged.react {
+                Some(emoji) => (
+                    ChangeWhat::React {
+                        emoji,
+                        on: forged.on.unwrap_or(true),
+                    },
+                    match &forged.by {
+                        Some(who) => reactor(who)?,
+                        None => cert.to_owned(),
+                    },
+                ),
+                None if forged.by.is_some() || forged.on.is_some() => {
+                    bail!("--record {json}: \"by\" and \"on\" belong to a reaction")
+                }
+                None => (
+                    match forged.edit {
+                        Some(body) => ChangeWhat::Edit { body: Some(body) },
+                        None => ChangeWhat::Delete,
+                    },
+                    cert.to_owned(),
+                ),
+            };
             Ok(ChangeRecord {
                 q,
-                what: match forged.edit {
-                    Some(body) => ChangeWhat::Edit { body: Some(body) },
-                    None => ChangeWhat::Delete,
+                rev: match what {
+                    ChangeWhat::React { .. } => 0,
+                    _ => forged.rev.unwrap_or(1).max(1),
                 },
+                what,
                 m: MessageRef {
                     k: ref_key(&Content {
                         channel: key,
@@ -199,8 +262,7 @@ fn forged_records(
                     ts: forged.sent_at,
                 },
                 at: forged.at.unwrap_or(now),
-                by: cert.to_owned(),
-                rev: forged.rev.unwrap_or(1).max(1),
+                by,
                 qk: Vec::new(),
             })
         })
@@ -252,10 +314,23 @@ async fn forge(
         .cert_hash
         .clone()
         .context("the author has no certificate")?;
-    let records = forged_records(records, &key, &author.name, &cert, now_millis())?;
+    let reactor = |name: &str| {
+        find_user(&state, name)
+            .and_then(|user| user.cert_hash.clone())
+            .with_context(|| format!("no user {name:?} with a certificate"))
+    };
+    let records = forged_records(records, &key, &author.name, &cert, now_millis(), reactor)?;
     // Any number that is not the epoch of a real log; the time is good enough for a test.
     let epoch = now_millis().unsigned_abs() ^ u64::from(std::process::id());
-    let hello = serde_json::json!({"app": "mumcord", "v": 1, "features": [HIST2_FEATURE]})
+    let features: &[&str] = if records
+        .iter()
+        .any(|r| matches!(r.what, ChangeWhat::React { .. }))
+    {
+        &[HIST2_FEATURE, react::FEATURE]
+    } else {
+        &[HIST2_FEATURE]
+    };
+    let hello = serde_json::json!({"app": "mumcord", "v": 1, "features": features})
         .to_string()
         .into_bytes();
     let own = state.session;
@@ -378,6 +453,66 @@ fn msg_edit(bot: &Bot, command: Command) -> Result<()> {
     Ok(())
 }
 
+/// `react`: sends the reaction notices; the reactor is this bot, as the server reports it.
+fn react(bot: &Bot, command: Command) -> Result<()> {
+    let Command::React {
+        channel,
+        author,
+        text,
+        sent_at,
+        emoji,
+        remove,
+        count,
+        to,
+    } = command
+    else {
+        bail!("not a reaction");
+    };
+    let state = bot.state();
+    let own = state.own_user().context("not logged in")?;
+    let channel_id = match &channel {
+        Some(name) => resolve_channel(&state, name)?,
+        None => own.channel_id,
+    };
+    let key = channel_key(&state, channel_id).context("unknown channel")?;
+    let author = match &author {
+        Some(name) => find_user(&state, name).with_context(|| format!("no user {name:?}"))?,
+        None => own,
+    };
+    let message = MessageRef {
+        k: ref_key(&Content {
+            channel: &key,
+            sender_name: &author.name,
+            sender_cert_hash: author.cert_hash.as_deref(),
+            sent_at,
+            body: &text,
+        }),
+        ts: sent_at,
+    };
+    let receivers = sessions(&state, &to)?;
+    let mut id = 1;
+    for _ in 0..count {
+        for emoji in &emoji {
+            let now = now_millis();
+            let notice = react::Notice {
+                action: if remove { Action::Remove } else { Action::Add },
+                channel: Some(key.clone()),
+                message,
+                now,
+                at: now,
+                emoji: emoji.clone(),
+            };
+            let document = react::encode(&notice).context("the notice is too large")?;
+            for packet in react::packets(id, &document) {
+                bot.handle()
+                    .send_plugin_data(&receivers, react::DATA_ID, packet)?;
+            }
+            id = id.wrapping_add(1);
+        }
+    }
+    Ok(())
+}
+
 fn sessions(state: &ServerState, names: &[String]) -> Result<Vec<u32>> {
     names
         .iter()
@@ -407,6 +542,7 @@ mod tests {
             "Alice",
             CERT,
             9000,
+            no_reactor,
         )
         .expect("records");
         assert_eq!(records[0].what, ChangeWhat::Delete);
@@ -463,6 +599,74 @@ mod tests {
                 why: DenyReason::Unsupported
             }
         );
-        assert!(forged_records(&["{}".to_owned()], "Lobby", "Alice", CERT, 0).is_err());
+        assert!(forged_records(&["{}".to_owned()], "Lobby", "Alice", CERT, 0, no_reactor).is_err());
+    }
+
+    fn no_reactor(name: &str) -> Result<String> {
+        bail!("no user {name:?}")
+    }
+
+    #[test]
+    fn invented_reactions_name_the_reactor_and_read_back_as_reactions() {
+        const DAVE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+        let reactor = |name: &str| match name {
+            "Dave" => Ok(DAVE.to_owned()),
+            _ => no_reactor(name),
+        };
+        let records = forged_records(
+            &[
+                r#"{"text": "hello", "sent_at": 1000, "react": "👎", "by": "Dave"}"#.to_owned(),
+                r#"{"text": "hello", "sent_at": 1000, "react": "👍", "on": false}"#.to_owned(),
+                r#"{"text": "hello", "sent_at": 1000}"#.to_owned(),
+            ],
+            "Lobby",
+            "Alice",
+            CERT,
+            9000,
+            reactor,
+        )
+        .expect("records");
+        assert_eq!(
+            (
+                records[0].what.clone(),
+                records[0].by.as_str(),
+                records[0].rev
+            ),
+            (
+                ChangeWhat::React {
+                    emoji: "👎".into(),
+                    on: true
+                },
+                DAVE,
+                0
+            )
+        );
+        assert_eq!(
+            (records[1].what.clone(), records[1].by.as_str()),
+            (
+                ChangeWhat::React {
+                    emoji: "👍".into(),
+                    on: false
+                },
+                CERT
+            )
+        );
+        assert_eq!(records[0].m, records[2].m, "the same message");
+        let answer = forged_answer(
+            &records,
+            7,
+            1,
+            &Request::Changes {
+                channel: 1,
+                since: None,
+                limit: 100,
+            },
+        );
+        let document = v2::encode_answer(&answer, true);
+        assert_eq!(v2::decode_answer(&document).expect("answer").answer, answer);
+        let unknown = r#"{"text": "x", "sent_at": 1, "react": "👍", "by": "Eve"}"#.to_owned();
+        assert!(forged_records(&[unknown], "Lobby", "Alice", CERT, 0, reactor).is_err());
+        let stray = r#"{"text": "x", "sent_at": 1, "on": false}"#.to_owned();
+        assert!(forged_records(&[stray], "Lobby", "Alice", CERT, 0, reactor).is_err());
     }
 }

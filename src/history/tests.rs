@@ -652,7 +652,8 @@ fn the_notice_states_the_real_limits() {
             "<b>History bot</b><br>This bot records the chat of Lobby, so Mumcord users can \
              load messages from before they joined (history sync). {limits} Private messages \
              and voice are never recorded. Messages their authors delete are removed from the \
-             record; people who already saw them keep them."
+             record; people who already saw them keep them. Mumcord users' emoji reactions to \
+             messages in these channels are recorded too."
         )
     };
     // Without pictures, the text of the limits before spec 07 stays word for word.
@@ -702,7 +703,8 @@ fn the_notice_states_the_real_limits() {
         "People who join can read the last 14 days. Mumcord users can search the recorded \
          messages of channels they are in. Private messages and voice are never recorded. \
          Messages their authors delete are removed from the record; people who already saw them \
-         keep them. After downtime the bot asks Mumcord users who share their history for the \
+         keep them. Mumcord users' emoji reactions to messages in these channels are recorded \
+         too. After downtime the bot asks Mumcord users who share their history for the \
          messages it missed in these channels."
     ));
 }
@@ -999,6 +1001,7 @@ fn open_channels_need_no_proof_even_with_tokens() {
 mod backfill;
 mod catchup;
 mod fast;
+mod reactions;
 mod retention;
 mod shutdown;
 mod v2_cd;

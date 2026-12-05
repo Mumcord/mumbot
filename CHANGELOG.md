@@ -6,6 +6,19 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- History module: emoji reactions (Mumcord spec 27). The bot announces `react`, records the
+  reactions Mumcord users send in the channels it records (`mumcord.react`, only the sender's
+  own, never from guests, one fully-qualified emoji, at most 20 different emoji per message and
+  10 per person, 2 notices per second with a burst of 20) and serves them as `react` records in
+  `changes` to Mumcord clients that announced `react`, under the same access rules as the
+  messages. Reactions stay when a message is edited, go with it when its author deletes it or
+  the retention removes it, and removed ones are remembered for 90 days. The bot's comment says
+  that it records reactions too.
+- Test bot: `react` sends reaction notices (also floods and invalid emoji), and `history-forge`
+  serves invented reaction records.
+
 ## [0.7.0] - 2026-12-03
 
 ### Fixed

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::{Bucket, Core, channel_key, recorded_channels};
 use crate::history::msgedit::{self, Assembled, Assembler, Change as Notice, MAX_REVISION};
-use crate::history::store::{Applied, Change, ChangeKind, Trust};
+use crate::history::store::{Applied, Change, ChangeKind, LoggedKind, Trust};
 use crate::history::v2::{
     Answer, ChangeRecord, ChangeWhat, DenyReason, MAX_QUOTE_KEYS, MessageRef,
 };
@@ -26,17 +26,49 @@ const NOTICE_BURST: f64 = 10.0;
 /// new senders are refused until older budgets have refilled.
 const MAX_NOTICE_SENDERS: usize = 1024;
 
+/// The notice budgets of the senders, one per certificate.
+pub(super) struct SenderBudgets {
+    rate: f64,
+    burst: f64,
+    buckets: HashMap<String, Bucket>,
+}
+
+impl SenderBudgets {
+    pub(super) fn new(rate: f64, burst: f64) -> Self {
+        Self {
+            rate,
+            burst,
+            buckets: HashMap::new(),
+        }
+    }
+
+    /// Takes one notice from the budget of the certificate `cert`. Budgets that have refilled
+    /// are forgotten once the map is full, and a new sender past the cap is refused.
+    pub(super) fn take(&mut self, cert: &str, now: i64) -> bool {
+        if !self.buckets.contains_key(cert) && self.buckets.len() >= MAX_NOTICE_SENDERS {
+            self.buckets.retain(|_, bucket| !bucket.is_full(now));
+            if self.buckets.len() >= MAX_NOTICE_SENDERS {
+                return false;
+            }
+        }
+        self.buckets
+            .entry(cert.to_owned())
+            .or_insert_with(|| Bucket::new(self.rate, self.burst, now))
+            .take(now)
+    }
+}
+
 /// What the notice side remembers.
 pub(super) struct Notices {
     assembler: Assembler,
-    budgets: HashMap<String, Bucket>,
+    budgets: SenderBudgets,
 }
 
 impl Default for Notices {
     fn default() -> Self {
         Self {
             assembler: msgedit::SLICES.assembler(),
-            budgets: HashMap::new(),
+            budgets: SenderBudgets::new(NOTICE_RATE, NOTICE_BURST),
         }
     }
 }
@@ -44,21 +76,6 @@ impl Default for Notices {
 impl Notices {
     pub(super) fn left(&mut self, session: u32) {
         self.assembler.forget(session);
-    }
-
-    /// Takes one notice from the budget of the certificate `cert`. Budgets that have refilled
-    /// are forgotten once the map is full, and a new sender past the cap is refused.
-    fn take_budget(&mut self, cert: &str, now: i64) -> bool {
-        if !self.budgets.contains_key(cert) && self.budgets.len() >= MAX_NOTICE_SENDERS {
-            self.budgets.retain(|_, bucket| !bucket.is_full(now));
-            if self.budgets.len() >= MAX_NOTICE_SENDERS {
-                return false;
-            }
-        }
-        self.budgets
-            .entry(cert.to_owned())
-            .or_insert_with(|| Bucket::new(NOTICE_RATE, NOTICE_BURST, now))
-            .take(now)
     }
 }
 
@@ -81,7 +98,7 @@ impl Core {
             Err(_) => return refused("malformed"),
         };
         // A notice counts once, with its first slice.
-        if slice.index == 0 && !self.notices.take_budget(&cert, now) {
+        if slice.index == 0 && !self.notices.budgets.take(&cert, now) {
             self.notices.assembler.forget(sender);
             return refused("rate");
         }
@@ -133,7 +150,7 @@ impl Core {
     }
 
     /// Whether `key` is the key of a channel the bot records.
-    fn records_key(&self, key: &str) -> bool {
+    pub(super) fn records_key(&self, key: &str) -> bool {
         recorded_channels(&self.config, &self.state)
             .into_iter()
             .any(|id| channel_key(&self.state, id).as_deref() == Some(key))
@@ -142,7 +159,8 @@ impl Core {
     /// The answer to a `changes` request of `requester` for `channel`, within `budget` bytes
     /// of the encoded answer. Who may ask follows the rules of `list`; deletion records carry
     /// no text and are listed whatever the read-back limit, edit records outside it without
-    /// their body (MB-21.9).
+    /// their body (MB-21.9). Reaction records go only to requesters that announced `react`,
+    /// and only for messages inside the read-back limit (MB-27.5, FR-27.55).
     pub(super) fn serve_changes(
         &mut self,
         requester: u32,
@@ -164,11 +182,12 @@ impl Core {
                 why: DenyReason::Locked,
             };
         }
+        let reactions = self.peers.get(&requester).is_some_and(|peer| peer.react);
         let listed = self.store.epoch().and_then(|epoch| {
             let known = since.filter(|(e, _)| *e == epoch);
             let start = known.map_or(1, |(_, seq)| seq.max(1));
             self.store
-                .changes_from(&key, start, limit.max(1))
+                .changes_from(&key, start, limit.max(1), reactions)
                 .map(|(records, more)| {
                     (
                         epoch,
@@ -179,7 +198,7 @@ impl Core {
                     )
                 })
         });
-        let (epoch, start, reset, mut records, mut more) = match listed {
+        let (epoch, start, reset, records, mut more) = match listed {
             Ok(listed) => listed,
             Err(error) => {
                 tracing::warn!(%error, "history: reading the change log failed");
@@ -190,44 +209,56 @@ impl Core {
         };
         // Every byte of a body may be escaped once; the rest of a record is small.
         let mut used = 256;
-        let fits = records
-            .iter()
-            .take_while(|r| {
-                used += 512 + r.body.as_ref().map_or(0, |b| 2 * b.len());
-                used <= budget
-            })
-            .count();
-        if fits < records.len() {
-            records.truncate(fits);
-            more = true;
+        let mut next = start;
+        let mut listed = Vec::new();
+        for r in records {
+            let readable = r.sent_at >= from && r.sent_at < to;
+            let what = match r.kind {
+                LoggedKind::Edit(body) => ChangeWhat::Edit {
+                    body: readable.then_some(body),
+                },
+                LoggedKind::Delete => ChangeWhat::Delete,
+                // A reaction says something about a person: it follows its message's
+                // visibility. The record is skipped, the cursor still moves past it.
+                LoggedKind::React { .. } if !readable => {
+                    next = r.seq + 1;
+                    continue;
+                }
+                LoggedKind::React { emoji, on } => ChangeWhat::React { emoji, on },
+            };
+            used += 512
+                + match &what {
+                    ChangeWhat::Edit { body: Some(body) } => 2 * body.len(),
+                    _ => 0,
+                };
+            if used > budget {
+                more = true;
+                break;
+            }
+            next = r.seq + 1;
+            listed.push(ChangeRecord {
+                q: r.seq,
+                rev: match what {
+                    ChangeWhat::React { .. } => 0,
+                    _ => r.rev.max(1),
+                },
+                what,
+                m: MessageRef {
+                    k: r.key,
+                    ts: r.sent_at,
+                },
+                at: r.at,
+                by: r.by,
+                qk: r.quote_keys.into_iter().take(MAX_QUOTE_KEYS).collect(),
+            });
         }
-        let next = records.last().map_or(start, |r| r.seq + 1);
-        tracing::debug!(count = records.len(), "history: sending changes");
+        tracing::debug!(count = listed.len(), "history: sending changes");
         Answer::Changes {
             epoch,
             next,
             more,
             reset,
-            records: records
-                .into_iter()
-                .map(|r| ChangeRecord {
-                    q: r.seq,
-                    what: match r.body {
-                        Some(body) => ChangeWhat::Edit {
-                            body: (r.sent_at >= from && r.sent_at < to).then_some(body),
-                        },
-                        None => ChangeWhat::Delete,
-                    },
-                    m: MessageRef {
-                        k: r.key,
-                        ts: r.sent_at,
-                    },
-                    at: r.at,
-                    by: r.by,
-                    rev: r.rev.max(1),
-                    qk: r.quote_keys.into_iter().take(MAX_QUOTE_KEYS).collect(),
-                })
-                .collect(),
+            records: listed,
         }
     }
 }
@@ -244,7 +275,7 @@ mod tests {
     const REFILL_MS: i64 = (NOTICE_BURST / NOTICE_RATE * 1000.0) as i64;
 
     fn drain(notices: &mut Notices, cert: &str, now: i64) {
-        while notices.take_budget(cert, now) {}
+        while notices.budgets.take(cert, now) {}
     }
 
     #[test]
@@ -252,8 +283,8 @@ mod tests {
         let mut notices = Notices::default();
         for i in 0..MAX_NOTICE_SENDERS * 4 {
             let now = i as i64 * REFILL_MS;
-            assert!(notices.take_budget(&format!("cert-{i}"), now));
-            assert!(notices.budgets.len() <= MAX_NOTICE_SENDERS);
+            assert!(notices.budgets.take(&format!("cert-{i}"), now));
+            assert!(notices.budgets.buckets.len() <= MAX_NOTICE_SENDERS);
         }
     }
 
@@ -264,13 +295,13 @@ mod tests {
             drain(&mut notices, &format!("cert-{i}"), 0);
         }
         let later = REFILL_MS;
-        assert!(notices.take_budget("newcomer", later));
-        assert_eq!(notices.budgets.len(), 1);
+        assert!(notices.budgets.take("newcomer", later));
+        assert_eq!(notices.budgets.buckets.len(), 1);
         // A forgotten sender starts again with the full burst, as its refilled bucket had.
         for _ in 0..NOTICE_BURST as usize {
-            assert!(notices.take_budget("cert-0", later));
+            assert!(notices.budgets.take("cert-0", later));
         }
-        assert!(!notices.take_budget("cert-0", later));
+        assert!(!notices.budgets.take("cert-0", later));
     }
 
     #[test]
@@ -281,10 +312,10 @@ mod tests {
         }
         drain(&mut notices, "active", REFILL_MS / 2);
         // The newcomer clears the refilled budgets, but not the half-refilled one.
-        assert!(notices.take_budget("newcomer", REFILL_MS));
-        assert_eq!(notices.budgets.len(), 2);
+        assert!(notices.budgets.take("newcomer", REFILL_MS));
+        assert_eq!(notices.budgets.buckets.len(), 2);
         let mut left = 0;
-        while notices.take_budget("active", REFILL_MS) {
+        while notices.budgets.take("active", REFILL_MS) {
             left += 1;
         }
         assert_eq!(left, (NOTICE_BURST / 2.0) as usize);
@@ -296,8 +327,8 @@ mod tests {
         for i in 0..MAX_NOTICE_SENDERS {
             drain(&mut notices, &format!("cert-{i}"), 0);
         }
-        assert!(!notices.take_budget("newcomer", 1));
-        assert!(!notices.budgets.contains_key("newcomer"));
-        assert_eq!(notices.budgets.len(), MAX_NOTICE_SENDERS);
+        assert!(!notices.budgets.take("newcomer", 1));
+        assert!(!notices.budgets.buckets.contains_key("newcomer"));
+        assert_eq!(notices.budgets.buckets.len(), MAX_NOTICE_SENDERS);
     }
 }

@@ -19,17 +19,21 @@ use super::hash::{Content, REF_KEY_LEN, ref_key};
 use super::images::{self, ImageRef};
 
 mod changes;
+mod reactions;
 mod search;
 
-pub use changes::{Applied, Change, ChangeKind, LoggedChange, Refusal, Trust};
+pub use changes::{Applied, Change, ChangeKind, LoggedChange, LoggedKind, Refusal, Trust};
+pub use reactions::{
+    MAX_EMOJI_PER_MESSAGE, MAX_EMOJI_PER_PERSON, Reacted, Reaction, ReactionRefusal,
+};
 pub use search::{Found, Searcher};
 
 /// Schema version in `PRAGMA user_version`. Version 2 (spec 06) added the origin columns of
 /// backfilled messages and the table `channel_state`; version 3 (spec 07) the reference keys,
 /// the pictures and incremental auto-vacuum; version 4 the search index; version 5 the change
 /// log, deletion markers and edited messages; version 6 the cursors into other holders' change
-/// lists.
-const SCHEMA_VERSION: i64 = 6;
+/// lists; version 7 the reactions (Mumcord spec 27).
+const SCHEMA_VERSION: i64 = 7;
 /// `PRAGMA auto_vacuum` value of incremental auto-vacuum.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// Free pages returned to the file system per step after a retention run (FR-7.6).
@@ -343,6 +347,28 @@ impl Store {
                      PRIMARY KEY (holder_cert, channel)
                  );
                  PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
+        if version < 7 {
+            // One row per message, reactor and emoji: the reaction's newest state and, with
+            // `seq` from the change log's counter, its record in the change log (MB-27.3,
+            // MB-27.5).
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS reaction (
+                     seq INTEGER NOT NULL UNIQUE,
+                     channel TEXT NOT NULL,
+                     ref_key BLOB NOT NULL,
+                     sent_at INTEGER NOT NULL,
+                     reactor TEXT NOT NULL,
+                     emoji TEXT NOT NULL,
+                     added INTEGER NOT NULL,
+                     at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS reaction_ref ON reaction (channel, ref_key);
+                 CREATE INDEX IF NOT EXISTS reaction_seq ON reaction (channel, seq);
+                 PRAGMA user_version = 7;
                  COMMIT;",
             )?;
         }

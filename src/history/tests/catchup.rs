@@ -99,7 +99,7 @@ impl Holder {
         let (log, _) = self
             .core
             .store()
-            .changes_from("Lobby", 1, 100)
+            .changes_from("Lobby", 1, 100, true)
             .expect("log");
         log.into_iter().map(|r| r.by).collect()
     }
