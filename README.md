@@ -39,7 +39,7 @@ same in the official Mumble client and in [Mumcord](https://github.com/Mumcord/m
 | **Load test** | Fills a local test server with up to 1000 users, with churn, chat and talkers. | tester, from source | [cli.md](docs/cli.md#load-test) |
 | **`music`** | Plays MP3s (from a media folder, an upload or an allowed URL) as voice into a channel, with a queue, skip, stop and volume over an HTTP API. | main + tester | [music.md](docs/music.md) |
 | **`plugins`** | Stays online and suggests the Mumcord plugins your community uses to every Mumcord client that joins. | main + tester | [plugins.md](docs/plugins.md) |
-| **`history`** | Stays online, records the chat of the channels you choose (pictures included) and hands it to Mumcord clients that were offline (history sync), for as long as you choose. Search, edits and deletions, a fast link over a relay or a direct UDP port, and after its own downtime it asks Mumcord users for what it missed. | main + tester | [history.md](docs/history.md) |
+| **`history`** | Stays online, records the chat of the channels you choose (pictures included) and hands it to Mumcord clients that were offline (history sync), for as long as you choose. Search, edits and deletions, reactions, a fast link over a relay or a direct UDP port, and after its own downtime it asks Mumcord users for what it missed. | main + tester | [history.md](docs/history.md) |
 
 ### History bot at a glance
 
@@ -54,6 +54,9 @@ same in the official Mumble client and in [Mumcord](https://github.com/Mumcord/m
 - **Edits and deletions:** a change from the author's own certificate is applied; a deleted
   message is never served again. Changes made while the bot was away are caught up from the
   Mumcord users on the server ([Edited and deleted messages](docs/history.md#edited-and-deleted-messages)).
+- **Reactions:** Mumcord users' emoji reactions are recorded (only each person's own) and handed
+  to Mumcord clients that were away, under the same rules as the messages
+  ([Reactions](docs/history.md#reactions)).
 - **Fills its gaps after downtime:** it asks Mumcord users for the messages it missed and notes
   who supplied them (`backfill`, [Filling gaps after downtime](docs/history.md#filling-gaps-after-downtime)).
 - **Fast link (history sync v2):** Mumcord 0.11 and newer load the history in pages of 500
@@ -255,7 +258,7 @@ key, default and variable: [docs/configuration.md](docs/configuration.md); a com
 | [Webhook bot](docs/webhook.md) · [HTTP API](docs/http-api.md) | Endpoints, authentication, message format. |
 | [Peer bot](docs/peer.md) | Announce a mumpeer relay to Mumcord clients. |
 | [Music bot](docs/music.md) | Play MP3s into a channel: endpoints, sources, limits. |
-| [History bot](docs/history.md) | Record channel chat for Mumcord clients that were offline: retention, disk usage, search, edits and deletions, backfill, relay and direct fast link. |
+| [History bot](docs/history.md) | Record channel chat for Mumcord clients that were offline: retention, disk usage, search, edits and deletions, reactions, backfill, relay and direct fast link. |
 | [Plugins bot](docs/plugins.md) | Suggest your community's Mumcord plugins to everyone who joins. |
 | [CLI](docs/cli.md) | Every command and flag, test-bot scripts, voice checks, load test. |
 | [Security](docs/security.md) | API keys, the client certificate, TLS, server certificate checking. |
