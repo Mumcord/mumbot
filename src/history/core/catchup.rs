@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use super::slow::{DATA_ID as SLOW_ID, SLICES, SLOW_CHANGES};
 use super::{Core, channel_key};
 use crate::history::msgedit::MAX_REVISION;
-use crate::history::store::{Applied, Change, ChangeKind, Origin, Trust};
+use crate::history::store::{Applied, Change, ChangeKind, Origin, Reacted, Trust};
 use crate::history::v2::{self, Answer, ChangeRecord, ChangeWhat, DenyReason, Request};
 
 /// Least time between two asks of one person for one channel (Mumcord asks as often).
@@ -226,6 +226,13 @@ impl Core {
         };
         let mut tally = Tally::default();
         for record in &records {
+            if matches!(record.what, ChangeWhat::React { .. }) {
+                match self.apply_reaction_record(&ask.key, &ask.cert, record, now) {
+                    Some(Reacted::Done) => tally.applied += 1,
+                    _ => tally.refused += 1,
+                }
+                continue;
+            }
             match self.apply_record(&ask, &origin, record, now) {
                 Some(Applied::Done | Applied::NotHeld) => tally.applied += 1,
                 Some(Applied::Hidden) => tally.hidden += 1,
@@ -276,6 +283,7 @@ impl Core {
                 return None;
             }
             ChangeWhat::Edit { body: Some(body) } => ChangeKind::Edit(body.clone()),
+            ChangeWhat::React { .. } => return None,
         };
         // A change cannot be newer than the moment it is read.
         let at = record.at.min(now);

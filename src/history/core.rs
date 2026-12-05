@@ -32,10 +32,10 @@ use mumble_client_protocol::{Event, ServerState, TextMessage, User};
 use super::config::HistoryConfig;
 use super::hash::{Content, content_hash};
 use super::images;
-use super::msgedit;
 use super::proof::{self, Mac, NONCE_TTL_MS, Nonce};
 use super::store::{Record, Searcher, Store};
 use super::wire::{self, DATA_ID, Hash, MAX_MESSAGES, Packet, WireMessage};
+use super::{msgedit, react};
 use crate::checks::resolve_channel;
 use crate::peer::wire::{HELLO_ID, P2P_FEATURE, hello_lists};
 use crate::webhook::ChannelRef;
@@ -44,6 +44,7 @@ mod backfill;
 mod catchup;
 mod changes;
 mod fast;
+mod reactions;
 mod search;
 mod slow;
 
@@ -163,6 +164,8 @@ struct Peer {
     fast_capable: bool,
     /// The person's hello lists `hist2`: it may ask on the slow carrier (FR-7.56).
     hist2: bool,
+    /// The person's hello lists `react`: it gets reaction records (Mumcord FR-27.55).
+    react: bool,
     /// Searches on the fast link (FR-7.55).
     search_budget: Bucket,
 }
@@ -216,6 +219,8 @@ pub struct Core {
     slow: slow::Slow,
     /// Change notices (Mumcord spec 21).
     notices: changes::Notices,
+    /// Reaction notices (Mumcord spec 27).
+    reactions: reactions::Reactions,
     /// Reading other holders' change lists (MB-21.8).
     catchup: catchup::Catchup,
     /// When the next background step of the search index fill is due, and whether it is
@@ -252,6 +257,7 @@ impl Core {
             fast: fast::Serving::default(),
             slow: slow::Slow::default(),
             notices: changes::Notices::default(),
+            reactions: reactions::Reactions::default(),
             catchup: catchup::Catchup::default(),
             fill_at: now,
             fill_done: false,
@@ -322,6 +328,11 @@ impl Core {
                     self.on_notice(sender, &data.data, now);
                 }
             }
+            Event::PluginData(data) if data.data_id == react::DATA_ID => {
+                if let Some(sender) = data.sender {
+                    self.on_reaction(sender, &data.data, now);
+                }
+            }
             Event::PluginData(data) if data.data_id == HELLO_ID => {
                 let Some(sender) = data.sender else {
                     return;
@@ -329,6 +340,7 @@ impl Core {
                 if let Some(peer) = self.peers.get_mut(&sender) {
                     peer.hist2 = hello_lists(&data.data, HIST2_FEATURE);
                     peer.fast_capable = peer.hist2 && hello_lists(&data.data, P2P_FEATURE);
+                    peer.react = hello_lists(&data.data, react::FEATURE);
                 }
                 self.catch_up_holder(sender, now);
             }
@@ -345,6 +357,7 @@ impl Core {
                 self.fast = fast::Serving::default();
                 self.slow = slow::Slow::default();
                 self.notices = changes::Notices::default();
+                self.reactions = reactions::Reactions::default();
                 self.catchup = catchup::Catchup::default();
                 self.searches.clear();
             }
@@ -360,6 +373,7 @@ impl Core {
             fast_budget: Bucket::new(fast::RATE, fast::BURST, now),
             fast_capable: false,
             hist2: false,
+            react: false,
             search_budget: Bucket::new(search::SEARCH_RATE, search::SEARCH_BURST, now),
         });
         peer.inside = user.channel_id;
@@ -400,6 +414,7 @@ impl Core {
         self.fast.left(session);
         self.slow.left(session);
         self.notices.left(session);
+        self.reactions.left(session);
         self.catchup.left(session);
         self.searches.retain(|search| search.requester != session);
         self.holder_left(session, now);

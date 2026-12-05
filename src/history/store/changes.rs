@@ -10,12 +10,12 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Origin, Store};
+use super::{Origin, Store, reactions};
 use crate::history::core::SKEW_MS;
 use crate::history::hash::{Content, REF_KEY_LEN, ref_key};
 use crate::history::images;
 
-type Key = [u8; REF_KEY_LEN];
+pub(super) type Key = [u8; REF_KEY_LEN];
 
 /// How long an edit is accepted after the message was sent: 24 hours plus 5 minutes of
 /// tolerance for clocks (Mumcord FR-21.3, FR-21.18).
@@ -90,16 +90,30 @@ pub enum Applied {
     Refused(Refusal),
 }
 
+/// What a record of the change log says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoggedKind {
+    /// The newest body of an edit.
+    Edit(String),
+    Delete,
+    /// A reaction's newest state (Mumcord spec 27 FR-27.54).
+    React {
+        emoji: String,
+        on: bool,
+    },
+}
+
 /// One record of the change log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedChange {
     pub seq: u64,
-    /// The newest body of an edit; `None` for a deletion.
-    pub body: Option<String>,
+    pub kind: LoggedKind,
     pub key: Key,
     pub sent_at: i64,
     pub at: i64,
+    /// The author's certificate hash; of a reaction, the reactor's.
     pub by: String,
+    /// 0 for a reaction.
     pub rev: u32,
     pub quote_keys: Vec<Key>,
 }
@@ -254,31 +268,48 @@ impl Store {
     }
 
     /// Up to `limit` records of the change log of `channel` from sequence number `from` on,
-    /// oldest first, and whether more follow.
+    /// oldest first, and whether more follow. Reaction records are listed only with
+    /// `reactions`; edits, deletions and reactions share one sequence (FR-27.54).
     pub fn changes_from(
         &self,
         channel: &str,
         from: u64,
         limit: u32,
+        reactions: bool,
     ) -> Result<(Vec<LoggedChange>, bool)> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, body, ref_key, sent_at, at, by_cert, rev, quote_keys FROM change
-             WHERE channel = ?1 AND seq >= ?2 ORDER BY seq LIMIT ?3",
+            "SELECT seq, kind, body, ref_key, sent_at, at, by_cert, rev, quote_keys, NULL, NULL
+             FROM change WHERE channel = ?1 AND seq >= ?2
+             UNION ALL
+             SELECT seq, 'react', NULL, ref_key, sent_at, at, reactor, 0, NULL, emoji, added
+             FROM reaction WHERE ?4 AND channel = ?1 AND seq >= ?2
+             ORDER BY 1 LIMIT ?3",
         )?;
         let from = i64::try_from(from).unwrap_or(i64::MAX);
         let mut rows = stmt
-            .query_map(params![channel, from, i64::from(limit) + 1], |row| {
-                Ok(LoggedChange {
-                    seq: row.get::<_, i64>(0)?.unsigned_abs(),
-                    body: row.get(1)?,
-                    key: key16(row.get(2)?)?,
-                    sent_at: row.get(3)?,
-                    at: row.get(4)?,
-                    by: row.get(5)?,
-                    rev: row.get(6)?,
-                    quote_keys: quote_keys(row.get(7)?),
-                })
-            })?
+            .query_map(
+                params![channel, from, i64::from(limit) + 1, reactions],
+                |row| {
+                    let kind = match row.get::<_, String>(1)?.as_str() {
+                        "react" => LoggedKind::React {
+                            emoji: row.get(9)?,
+                            on: row.get(10)?,
+                        },
+                        "edit" => LoggedKind::Edit(row.get(2)?),
+                        _ => LoggedKind::Delete,
+                    };
+                    Ok(LoggedChange {
+                        seq: row.get::<_, i64>(0)?.unsigned_abs(),
+                        kind,
+                        key: key16(row.get(3)?)?,
+                        sent_at: row.get(4)?,
+                        at: row.get(5)?,
+                        by: row.get(6)?,
+                        rev: row.get(7)?,
+                        quote_keys: quote_keys(row.get(8)?),
+                    })
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
@@ -350,12 +381,14 @@ impl Store {
             &change.quote_keys,
             true,
         )?;
-        // The edits of a deleted message go with it: their bodies are its text.
+        // The edits of a deleted message go with it: their bodies are its text. So do its
+        // reactions and their records (MB-27.4).
         conn.execute(
             "DELETE FROM change WHERE channel = ?1 AND kind = 'edit' AND ref_key = ?2
                AND sent_at BETWEEN ?3 - ?4 AND ?3 + ?4",
             params![change.channel, key.as_slice(), sent_at, SKEW_MS],
         )?;
+        reactions::erase(conn, &change.channel, &key, sent_at)?;
         log(conn, change, &key, sent_at, None)?;
         Ok(if target.is_some() || hidden > 0 {
             Applied::Done
@@ -556,7 +589,8 @@ impl Store {
     /// Prunes what the change log and its markers keep (FR-7.66, MB-21.5, MB-21.8): records
     /// 90 days after their change once their message is older than the retention
     /// (`retention_before`, `None` for unlimited); markers with the retention only; hidden
-    /// messages after `unconfirmed_before`. Count limit and size cap never remove markers.
+    /// messages after `unconfirmed_before`; reactions as [`Store::prune_reactions`] says.
+    /// Count limit and size cap never remove markers.
     pub fn prune_changes(
         &self,
         now: i64,
@@ -580,6 +614,7 @@ impl Store {
                 .conn
                 .execute("DELETE FROM tombstone WHERE sent_at < ?1", [before])?;
         }
+        removed += self.prune_reactions(now, retention_before)?;
         Ok(removed)
     }
 }
@@ -675,8 +710,7 @@ fn log(
     sent_at: i64,
     body: Option<&str>,
 ) -> Result<()> {
-    let seq: i64 = conn.query_row("SELECT next_seq FROM meta", [], |row| row.get(0))?;
-    conn.execute("UPDATE meta SET next_seq = ?1", [seq + 1])?;
+    let seq = next_seq(conn)?;
     if body.is_some() {
         conn.execute(
             "DELETE FROM change WHERE channel = ?1 AND kind = 'edit' AND ref_key = ?2
@@ -702,4 +736,11 @@ fn log(
         ],
     )?;
     Ok(())
+}
+
+/// Takes the next sequence number of the change log, shared by every kind of record.
+pub(super) fn next_seq(conn: &Connection) -> Result<i64> {
+    let seq: i64 = conn.query_row("SELECT next_seq FROM meta", [], |row| row.get(0))?;
+    conn.execute("UPDATE meta SET next_seq = ?1", [seq + 1])?;
+    Ok(seq)
 }

@@ -19,6 +19,7 @@ pub mod images;
 pub mod link;
 pub mod msgedit;
 pub mod proof;
+pub mod react;
 pub mod slices;
 pub mod store;
 pub mod v2;
@@ -481,7 +482,8 @@ pub fn notice(config: &HistoryConfig, channels: &[&str]) -> String {
         "<b>History bot</b><br>This bot records the chat of {which}, so Mumcord users can load \
          messages from before they joined (history sync). {kept}{pictures}{read}{search} Private \
          messages and voice are never recorded. Messages their authors delete are removed from \
-         the record; people who already saw them keep them.{backfill}"
+         the record; people who already saw them keep them. Mumcord users' emoji reactions to \
+         messages in these channels are recorded too.{backfill}"
     )
 }
 

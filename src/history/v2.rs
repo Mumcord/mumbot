@@ -25,6 +25,7 @@ use bovnar::{
 use super::core::MAX_BODY;
 use super::images::{hex, sha256_hex};
 use super::proof::{MAX_PROOFS, Mac, Nonce};
+use super::react::MAX_EMOJI;
 use super::wire::{HASH_LEN, WireError};
 
 /// Layout version, entry `v`. Raised only when an existing entry changes or goes away.
@@ -206,6 +207,11 @@ pub enum ChangeWhat {
         body: Option<String>,
     },
     Delete,
+    /// A reaction by `by` (Mumcord spec 27 FR-27.54): `on` is `true` while it is in place.
+    React {
+        emoji: String,
+        on: bool,
+    },
 }
 
 /// One record of a `changes` answer (FR-16.31).
@@ -216,8 +222,9 @@ pub struct ChangeRecord {
     /// The message as originally sent.
     pub m: MessageRef,
     pub at: i64,
-    /// The author's certificate hash.
+    /// The author's certificate hash; of a reaction, the reactor's.
     pub by: String,
+    /// Revision of an edit or deletion; 0 for a reaction, which has none.
     pub rev: u32,
     pub qk: Vec<[u8; 16]>,
 }
@@ -455,9 +462,14 @@ pub fn encode_answer(answer: &Answer, last: bool) -> Vec<u8> {
             w.write_uint("next", *next, 64, Base::DECIMAL)?;
             w.write_bool("more", *more)?;
             w.write_bool("reset", *reset)?;
+            // Reaction records go only to requesters that announced `react` (FR-27.55), so a
+            // list without one keeps the layout older clients read.
+            let reactions = records
+                .iter()
+                .any(|r| matches!(r.what, ChangeWhat::React { .. }));
             begin_list(w, "m")?;
             for record in records {
-                write_change(w, record)?;
+                write_change(w, record, reactions)?;
             }
             w.end_array_row()
         }
@@ -868,8 +880,10 @@ fn limit(doc: &DomDoc, max: usize) -> Result<u32, WireError> {
 }
 
 /// One change record. Every record has the same entries in the same order, so `b` is `null`
-/// for a deletion and for an edit sent without its body, and `qk` is always a list.
-fn write_change(w: &mut Writer, record: &ChangeRecord) -> bovnar::Result<()> {
+/// for a deletion and for an edit sent without its body, and `qk` is always a list. In a list
+/// with reaction records every record also has `e` and `on` (`null` where they do not apply),
+/// and a reaction has `rev` and `b` as `null` and an empty `qk`.
+fn write_change(w: &mut Writer, record: &ChangeRecord, reactions: bool) -> bovnar::Result<()> {
     w.emit(Event::StructStart, EmitSpec::NONE)?;
     w.write_uint("q", record.q, 64, Base::DECIMAL)?;
     w.write_string(
@@ -877,6 +891,7 @@ fn write_change(w: &mut Writer, record: &ChangeRecord) -> bovnar::Result<()> {
         match record.what {
             ChangeWhat::Edit { .. } => "edit",
             ChangeWhat::Delete => "del",
+            ChangeWhat::React { .. } => "react",
         },
     )?;
     w.begin_struct("m")?;
@@ -885,7 +900,10 @@ fn write_change(w: &mut Writer, record: &ChangeRecord) -> bovnar::Result<()> {
     w.end_struct()?;
     write_time(w, "at", record.at)?;
     w.write_string("by", &record.by)?;
-    w.write_uint("rev", record.rev.into(), 32, Base::DECIMAL)?;
+    match record.what {
+        ChangeWhat::React { .. } => w.write_null("rev")?,
+        _ => w.write_uint("rev", record.rev.into(), 32, Base::DECIMAL)?,
+    }
     begin_list(w, "qk")?;
     for key in record.qk.iter().take(MAX_QUOTE_KEYS) {
         write_octets_item(w, key)?;
@@ -894,6 +912,18 @@ fn write_change(w: &mut Writer, record: &ChangeRecord) -> bovnar::Result<()> {
     match &record.what {
         ChangeWhat::Edit { body: Some(body) } => w.write_string("b", &carryable(body))?,
         _ => w.write_null("b")?,
+    }
+    if reactions {
+        match &record.what {
+            ChangeWhat::React { emoji, on } => {
+                w.write_string("e", &carryable(emoji))?;
+                w.write_uint("on", u64::from(*on), 8, Base::DECIMAL)?;
+            }
+            _ => {
+                w.write_null("e")?;
+                w.write_null("on")?;
+            }
+        }
     }
     w.emit(Event::StructEnd, EmitSpec::NONE)
 }
@@ -910,7 +940,20 @@ fn read_change(node: DomNode<'_>) -> Result<ChangeRecord, WireError> {
     let what = match text(required(node.get("t"))?, MAX_KIND)? {
         "edit" => ChangeWhat::Edit { body },
         "del" if body.is_none() => ChangeWhat::Delete,
+        "react" if body.is_none() => ChangeWhat::React {
+            emoji: text(required(node.get("e"))?, MAX_EMOJI)?.to_owned(),
+            on: uint(required(node.get("on"))?, 1)? == 1,
+        },
         _ => return Err(WireError::Malformed),
+    };
+    // A reaction has no revision; an edit or deletion always has one.
+    let rev = match (&what, optional(node.get("rev"))) {
+        (ChangeWhat::React { .. }, _) => 0,
+        (_, Some(rev)) => match uint(rev, u32::MAX.into())? {
+            0 => return Err(WireError::Malformed),
+            rev => rev as u32,
+        },
+        (_, None) => return Err(WireError::Malformed),
     };
     Ok(ChangeRecord {
         q: uint(required(node.get("q"))?, u64::MAX)?,
@@ -921,10 +964,7 @@ fn read_change(node: DomNode<'_>) -> Result<ChangeRecord, WireError> {
         },
         at: time(required(node.get("at"))?)?,
         by: by.to_owned(),
-        rev: match uint(required(node.get("rev"))?, u32::MAX.into())? {
-            0 => return Err(WireError::Malformed),
-            rev => rev as u32,
-        },
+        rev,
         qk: match optional(node.get("qk")) {
             Some(keys) => list(keys, MAX_QUOTE_KEYS)?
                 .map(octets)

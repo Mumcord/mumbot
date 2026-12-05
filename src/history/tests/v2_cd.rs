@@ -533,11 +533,11 @@ fn sequence_numbers_are_never_reused_after_pruning() {
             START,
         )
         .expect("apply");
-    let first = store.changes_from("Lobby", 1, 10).expect("log").0[0].seq;
+    let first = store.changes_from("Lobby", 1, 10, true).expect("log").0[0].seq;
     assert!(store.prune_changes(now, Some(now), now).expect("prune") > 0);
     assert!(
         store
-            .changes_from("Lobby", 1, 10)
+            .changes_from("Lobby", 1, 10, true)
             .expect("log")
             .0
             .is_empty()
@@ -550,7 +550,7 @@ fn sequence_numbers_are_never_reused_after_pruning() {
             now,
         )
         .expect("apply");
-    let (log, _) = store.changes_from("Lobby", 1, 10).expect("log");
+    let (log, _) = store.changes_from("Lobby", 1, 10, true).expect("log");
     assert!(log[0].seq > first);
     assert_eq!(
         store.epoch().expect("epoch"),
@@ -745,7 +745,7 @@ fn an_authors_deletion_and_edit_are_logged_once() {
             .expect("apply"),
         Applied::Refused(Refusal::StaleRevision)
     );
-    let (log, _) = store.changes_from("Lobby", 1, 10).expect("log");
+    let (log, _) = store.changes_from("Lobby", 1, 10, true).expect("log");
     assert_eq!(log.len(), 2, "one record per change");
 }
 
@@ -858,7 +858,7 @@ fn a_passed_on_edit_replaces_only_a_backfilled_copy() {
         )
         .expect("origin");
     assert_eq!(origin, "Carol", "the copy now comes from Carol's history");
-    let (log, _) = store.changes_from("Lobby", 1, 10).expect("log");
+    let (log, _) = store.changes_from("Lobby", 1, 10, true).expect("log");
     assert!(log.is_empty(), "second-hand changes are never logged");
 }
 
