@@ -6,6 +6,8 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
 ### Added
 
 - History module: emoji reactions (Mumcord spec 27). The bot announces `react`, records the
@@ -18,6 +20,11 @@ All notable changes to Mumbot are listed here. The format follows
   that it records reactions too.
 - Test bot: `react` sends reaction notices (also floods and invalid emoji), and `history-forge`
   serves invented reaction records.
+
+### Changed
+
+- Uses `mumcord-p2p` 0.12.0 (Mumcord 0.12.0) and `mumble-client-protocol` 0.4.1, which marks the
+  bot's voice as real-time traffic, like the official Mumble client.
 
 ## [0.7.0] - 2026-12-03
 

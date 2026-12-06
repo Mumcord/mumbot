@@ -1,7 +1,7 @@
 [package]
 name = "mumbot"
 description = "Headless Mumble bots for standard Mumble servers: webhook, peer, history and music modules, plus a scripted test bot in the tester build"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.97"
 license = "AGPL-3.0-only"
@@ -12,7 +12,7 @@ publish = false
 # Published by the Mumcord client project; a minor bump (by hand or Dependabot) must pass the
 # live tests. mumcord-codec (Opus without device I/O, so static builds need no ALSA) gives the
 # bots' voice the same codec settings as the client.
-mumble-client-protocol = "0.3.0"
+mumble-client-protocol = "0.4.1"
 mumcord-codec = ">=0.9, <0.10"
 bytes = "1"
 hound = { version = "3.5", optional = true }
@@ -34,7 +34,7 @@ ring = "0.17"
 # (QUIC with certificate pinning, through the relay) from the crate Mumcord itself uses, so the
 # bot and the client share one wire format and one implementation of the link. 0.11.0 is the
 # first release with the relay use `hist` (history sync v2).
-mumcord-p2p = "0.11.0"
+mumcord-p2p = "0.12.0"
 # History sync v2 documents (spec 07, FR-7.20): the same Bovnar version Mumcord encodes with.
 bovnar = "2.2.0"
 # Music module: pure-Rust MP3 decoding (MPL-2.0) that builds statically everywhere, a real-time

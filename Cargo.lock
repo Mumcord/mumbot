@@ -1224,29 +1224,32 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "mumble-client-protocol"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4432fbc38fdfed55179bfaf9bce9bfc6c829f242ca1f8b502d761691ace41fda"
+checksum = "c34b5f47ed19c83ee83ac1a201c1cd34c8af89576df49c07a4d91df32a2e8b0d"
 dependencies = [
  "aes",
  "base64",
  "bytes",
+ "libc",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
  "rand",
  "rustls",
  "sha1",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 
 [[package]]
 name = "mumbot"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1292,9 +1295,9 @@ dependencies = [
 
 [[package]]
 name = "mumcord-p2p"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43e97d2460595b79739ddeeeae81c6a9c114ef2a5fcd58fb93059ad4fad45a64"
+checksum = "8faeb97a81990e325c438056d57b18119b4837f0c05d329d07ff1810d565beb0"
 dependencies = [
  "bovnar",
  "bytes",
