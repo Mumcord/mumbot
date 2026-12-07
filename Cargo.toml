@@ -13,7 +13,7 @@ publish = false
 # live tests. mumcord-codec (Opus without device I/O, so static builds need no ALSA) gives the
 # bots' voice the same codec settings as the client.
 mumble-client-protocol = "0.4.1"
-mumcord-codec = ">=0.9, <0.10"
+mumcord-codec = ">=0.9, <0.12"
 bytes = "1"
 hound = { version = "3.5", optional = true }
 tokio = { version = "1.54", features = ["full"] }
