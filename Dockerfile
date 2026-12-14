@@ -1,7 +1,7 @@
 # Multi-arch image of the Mumbot binary. The build stage runs on the build machine's own platform
 # and cross-compiles a static musl binary with zig, so an arm64 image never needs a slow emulated
 # Rust build. The `:-` defaults keep a plain `docker build` (without buildx) working.
-FROM --platform=${BUILDPLATFORM:-linux/amd64} ghcr.io/rust-cross/cargo-zigbuild:0.24.1 AS build
+FROM --platform=${BUILDPLATFORM:-linux/amd64} ghcr.io/rust-cross/cargo-zigbuild:0.25.0 AS build
 ARG TARGETARCH
 # Empty for the main bot, "tester" for the mumbot-tester image (spec 03, FR-3.12).
 ARG FEATURES=""
@@ -31,7 +31,7 @@ RUN case "${TARGETARCH:-amd64}" in \
     && cp "target/$target/release/mumbot" /out/mumbot
 
 # Alpine instead of scratch only for busybox `wget`, which the health check needs.
-FROM alpine:3.24
+FROM alpine:3.25
 COPY --from=build /out/mumbot /usr/local/bin/mumbot
 # The bot's client certificate (its identity on the server) lives here; keep it on a volume.
 COPY --from=build --chown=10001:10001 /out/data /data

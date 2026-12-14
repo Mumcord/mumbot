@@ -366,7 +366,7 @@ Each one lists what is compiled into that binary: the Rust crates with their ver
 and checksums (from `Cargo.lock`, without build and test dependencies) and the C libraries built
 from bundled sources and linked statically, Opus (from the `opusic-sys` crate) and SQLite (from
 `libsqlite3-sys`). The `mumbot-tester` SBOMs also hold the crates of the `tester` feature. C code
-that is part of a crate itself (for example in `ring`) is covered by that crate's entry. Not
+that is part of a crate itself (for example in `aws-lc-sys` or `ring`) is covered by that crate's entry. Not
 listed: the Alpine base image of the Docker images (it only adds the health check's `wget`) and
 the operating system's own libraries on Windows and macOS.
 
