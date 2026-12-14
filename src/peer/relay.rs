@@ -599,7 +599,7 @@ fn valid_host(host: &str) -> bool {
 
 /// TLS 1.3 client that accepts exactly the certificate with SHA-256 `pin`.
 fn pinned_connector(pin: String) -> Result<TlsConnector> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS setup")?
@@ -884,6 +884,10 @@ mod tests {
 
     /// A one-shot HTTPS relay with a fresh self-signed certificate; returns its URL and pin.
     async fn tls_relay() -> (String, String) {
+        tls_relay_with(rustls::crypto::aws_lc_rs::default_provider()).await
+    }
+
+    async fn tls_relay_with(provider: rustls::crypto::CryptoProvider) -> (String, String) {
         let generated =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
         let der = generated.cert.der().clone();
@@ -894,14 +898,12 @@ mod tests {
             .collect();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![der], key)
-        .expect("server config");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![der], key)
+            .expect("server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -953,5 +955,15 @@ mod tests {
             .await
             .expect_err("another certificate");
         assert!(format!("{error:#}").contains("api_fp"), "{error:#}");
+    }
+
+    /// mumpeer up to 0.4.0 has no post-quantum key exchange.
+    #[tokio::test]
+    async fn older_relays_still_work() {
+        #[expect(deprecated, reason = "older relays use it")]
+        let older = rustls::crypto::ring::default_provider();
+        let (url, pin) = tls_relay_with(older).await;
+        let status = relay(&url, &pin).status().await.expect("older relay");
+        assert_eq!(status.host, "relay.test");
     }
 }

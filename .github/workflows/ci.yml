@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      MUMPEER_REF: 6c7d1bb5dadb9fc413c7c7782d004ab93a8e7bb3
+      MUMPEER_REF: eb9a6d0c68d1b326c74fb32cde1ccd1f8174dbed
       MUMBOT_LIVE: "1"
       MUMBOT_PEER_RELAY: "1"
       MUMBOT_PORT_BASE: "44758"

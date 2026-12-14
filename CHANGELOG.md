@@ -6,6 +6,23 @@ All notable changes to Mumbot are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- TLS and QUIC use the crypto library aws-lc-rs instead of ring. Building Mumbot from source needs a
+  C compiler and, on some targets, CMake; the release binaries and the Docker image need nothing new.
+
+### Security
+
+- Connections to the Mumble server, the relay and Mumcord users offer the post-quantum key exchange
+  X25519MLKEM768 and use it when the other side supports it: Mumble servers with OpenSSL 3.5 or newer
+  (such as the official 1.6 image), mumpeer 0.5.0 and Mumcord 0.13.0. Older ones keep working.
+- Bovnar 2.2.1, which reads the history sync data of other people, fixes three problems with crafted
+  input. The worst (GHSA-4j76-9w83-hf89, high) lets a small document with very wide numbers keep the
+  processor busy for many seconds; the others are GHSA-pfrf-mfhm-36pj and GHSA-r7c3-97mv-9vgw (medium).
+- `serde_json` 1.0.157 fixes three problems in reading JSON (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659). The worst of them can overflow the stack on deeply nested JSON from an untrusted
+  source and crash the bot.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added
