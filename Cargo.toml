@@ -36,7 +36,7 @@ ring = "0.17"
 # (QUIC with certificate pinning, through the relay) from the crate Mumcord itself uses, so the
 # bot and the client share one wire format and one implementation of the link. 0.11.0 is the
 # first release with the relay use `hist` (history sync v2).
-mumcord-p2p = "0.13.0"
+mumcord-p2p = "0.14.0"
 # History sync v2 documents (spec 07, FR-7.20): the same Bovnar version Mumcord encodes with.
 bovnar = "2.2.1"
 # Music module: pure-Rust MP3 decoding (MPL-2.0) that builds statically everywhere, a real-time
